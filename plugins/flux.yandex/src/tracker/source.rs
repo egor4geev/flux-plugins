@@ -76,19 +76,22 @@ impl Tracker {
     }
 
     /// An action of the settings on the task, as its button does it but quietly; the answer when
-    /// Claude's session opens.
+    /// the agent's session opens.
     fn run_for_plugin(&mut self, query: u64, run: TaskRun, auth: &Auth) {
         if let Err(why) = ready(auth) {
             return tasks::started(query, Err(why));
         }
         let all = actions::actions();
-        let Some(action) = actions::by_id(&all, &run.action).cloned() else {
+        let Some(mut action) = actions::by_id(&all, &run.action).cloned() else {
             let why = trf(
-                "No Claude action \"{0}\" in the Yandex Tracker plugin's settings.",
+                "No agent action \"{0}\" in the Yandex Tracker plugin's settings.",
                 &[&run.action],
             );
             return tasks::started(query, Err(why));
         };
+        if let Some(agent) = run.agent.filter(|id| !id.trim().is_empty()) {
+            action.agent = Some(agent);
+        }
         let key = run.key.trim().to_ascii_uppercase();
         let caller = Caller::Run {
             query,
@@ -237,19 +240,20 @@ mod tests {
             branch_note(
                 "TRACK-142-fix",
                 Some("main"),
-                "Local changes are in the way of checking out 'TRACK-142-fix'"
+                "Local changes are in the way of checking out 'TRACK-142-fix'",
+                "Gemini"
             ),
-            "Local changes are in the way of checking out 'TRACK-142-fix'. Claude works on the \
+            "Local changes are in the way of checking out 'TRACK-142-fix'. Gemini works on the \
              current branch, main."
         );
         // Git's own words: the branch first.
         assert_eq!(
-            branch_note("TRACK-142-fix", None, "fatal: cannot lock ref."),
+            branch_note("TRACK-142-fix", None, "fatal: cannot lock ref.", "Claude"),
             "Couldn't check out the branch TRACK-142-fix: fatal: cannot lock ref. Claude works on \
              the current branch."
         );
         assert_eq!(
-            branch_note("TRACK-142-fix", Some("main"), ""),
+            branch_note("TRACK-142-fix", Some("main"), "", "Claude"),
             "Couldn't check out the branch TRACK-142-fix. Claude works on the current branch, main."
         );
     }

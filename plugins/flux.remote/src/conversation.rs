@@ -119,7 +119,8 @@ pub fn send(
             think(bot, host, session);
         }
         Err(err) => {
-            let note = trf(host, "Couldn't send it to Claude: {0}", &[&err]);
+            let agent = bot.session_agent_or(host, session);
+            let note = trf(host, "Couldn't send it to {0}: {1}", &[&agent, &err]);
             send_note(bot, host, thread, &render::escape(&note));
         }
     }
@@ -235,8 +236,9 @@ pub fn on_turn_end(bot: &mut Bot, host: &mut dyn Host, session: &str, summary: &
     if let Some(open) = bot.conversation.steps_open.remove(session) {
         send_steps(bot, host, session, thread, &open);
     }
+    let agent = bot.session_agent(session);
     let line = if !summary.failed {
-        done_line(host, summary)
+        done_line(host, &agent, summary)
     } else if stopped {
         // «⏹ Stopped» said it.
         disarm_if_idle(bot, host);
@@ -258,9 +260,19 @@ pub fn on_turn_end(bot: &mut Bot, host: &mut dyn Host, session: &str, summary: &
     disarm_if_idle(bot, host);
 }
 
-/// «✅ Done · 3 files · +12 −4».
-fn done_line(host: &dyn Host, summary: &TurnSummary) -> String {
-    let mut line = host.tr("✅ Done");
+/// «✅ [Gemini] Done in 24 s · 3 files · +12 −4 · context 34%».
+fn done_line(host: &dyn Host, agent: &str, summary: &TurnSummary) -> String {
+    let done = if summary.seconds > 0 {
+        let dur = format_duration(host, summary.seconds);
+        trf(host, "Done in {0}", &[&dur])
+    } else {
+        host.tr("Done")
+    };
+    let mut line = if agent.is_empty() {
+        format!("✅ {done}")
+    } else {
+        format!("✅ [{agent}] {done}")
+    };
     if !summary.files.is_empty() {
         let added: u64 = summary.files.iter().map(|file| u64::from(file.added)).sum();
         let removed: u64 = summary
@@ -271,7 +283,27 @@ fn done_line(host: &dyn Host, summary: &TurnSummary) -> String {
         let files = render::count(host, summary.files.len() as u64, "{0} file", "{0} files");
         line.push_str(&format!(" · {files} · +{added} −{removed}"));
     }
+    if let Some(ctx) = &summary.context {
+        line.push_str(&format!(
+            " · {}",
+            trf(host, "context {0}%", &[&ctx.percent])
+        ));
+    }
     line
+}
+
+fn format_duration(host: &dyn Host, seconds: u32) -> String {
+    if seconds < 60 {
+        trf(host, "{0} s", &[&seconds])
+    } else {
+        let minutes = seconds / 60;
+        let rem = seconds % 60;
+        if rem == 0 {
+            trf(host, "{0} min", &[&minutes])
+        } else {
+            trf(host, "{0} min {1} s", &[&minutes, &rem])
+        }
+    }
 }
 
 pub fn on_failed(bot: &mut Bot, host: &mut dyn Host, session: &str, error: &str) {
@@ -615,6 +647,7 @@ mod tests {
                 failed,
                 text: String::new(),
                 seconds: 3,
+                context: None,
             },
         )
     }
@@ -661,10 +694,39 @@ mod tests {
         assert_eq!(calls[0].1["rich_message"]["markdown"], "Hello **world**!");
         bot.on_claude(&mut host, turn(vec![(10, 2), (2, 2), (0, 0)], false));
         let calls = tg.flush(&mut bot, &mut host);
-        assert_eq!(calls[0].1["text"], "✅ Done · 3 files · +12 −4");
+        assert_eq!(
+            calls[0].1["text"],
+            "✅ [Claude] Done in 3 s · 3 files · +12 −4"
+        );
         bot.on_claude(&mut host, turn(vec![], true));
         let calls = tg.flush(&mut bot, &mut host);
         assert_eq!(calls[0].1["text"], "⚠️ The turn broke off");
+    }
+
+    #[test]
+    fn done_line_includes_agent_duration_and_context() {
+        let host = FakeHost::default();
+        let summary = TurnSummary {
+            turn: 2,
+            files: vec![TurnFile {
+                path: "src/lib.rs".into(),
+                added: 12,
+                removed: 4,
+                created: false,
+            }],
+            failed: false,
+            text: String::new(),
+            seconds: 24,
+            context: Some(flux_plugin_api::remote::ContextUsage {
+                used: 68_000,
+                max: 200_000,
+                percent: 34,
+            }),
+        };
+        assert_eq!(
+            done_line(&host, "Gemini", &summary),
+            "✅ [Gemini] Done in 24 s · 1 file · +12 −4 · context 34%"
+        );
     }
 
     #[test]

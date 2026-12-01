@@ -16,7 +16,9 @@
 //!   message says Claude works again ([`on_region`], checked on each connection too);
 //! - the subscription's limit is reached — one line with when it resets ([`on_limits`]).
 
-use flux_plugin_api::remote::{Mode, RegionState, Session, SessionState, UsageLimits};
+use std::collections::BTreeSet;
+
+use flux_plugin_api::remote::{AgentRegion, Mode, RegionState, Session, SessionState, UsageLimits};
 use flux_plugin_api::system::LocalTime;
 use serde_json::Value;
 
@@ -40,10 +42,10 @@ pub struct State {
     shown: Option<String>,
     /// The computer went to sleep: the note's message and when.
     sleep: Option<Sleep>,
-    /// The country's block message is on its way.
-    region_sending: bool,
-    /// The limit's line was told (until Claude goes again).
-    rejected: bool,
+    /// Per-agent country block message currently on its way (keyed by agent id).
+    region_sending: BTreeSet<String>,
+    /// Agents whose limit-reached line has already been posted (until allowed again).
+    rejected: BTreeSet<String>,
 }
 
 /// The note of the computer's sleep.
@@ -104,10 +106,10 @@ pub fn note(bot: &mut Bot, host: &mut dyn Host, text: &str) {
 }
 
 pub fn on_answer(bot: &mut Bot, host: &mut dyn Host, tag: &str, result: Result<Value, TgError>) {
-    let (what, thread) = match tag.split_once(':') {
-        Some((what, thread)) => (what, thread.parse::<i64>().ok()),
-        None => (tag, None),
-    };
+    let mut parts = tag.splitn(3, ':');
+    let what = parts.next().unwrap_or_default();
+    let thread = parts.next().and_then(|s| s.parse::<i64>().ok());
+    let extra = parts.next().unwrap_or_default();
     match what {
         "created" => {
             bot.general.creating = false;
@@ -115,7 +117,7 @@ pub fn on_answer(bot: &mut Bot, host: &mut dyn Host, tag: &str, result: Result<V
                 Ok(topic) if bot.chat().is_some() => {
                     bot.store.general = Some(topic.message_thread_id);
                     bot.store.status_message = None;
-                    bot.store.region_message = None;
+                    bot.store.region_messages.clear();
                     bot.general.shown = None;
                     bot.save(host);
                     welcome(bot, host);
@@ -152,14 +154,26 @@ pub fn on_answer(bot: &mut Bot, host: &mut dyn Host, tag: &str, result: Result<V
             }
         },
         "region" => {
-            bot.general.region_sending = false;
+            let agent = extra.to_string();
+            bot.general.region_sending.remove(&agent);
             match result.and_then(telegram::result::<Message>) {
                 Ok(message) if thread == bot.store.general => {
-                    bot.store.region_message = Some(message.message_id);
+                    bot.store
+                        .region_messages
+                        .insert(agent.clone(), message.message_id);
                     bot.save(host);
                     // Allowed again while it was on its way.
-                    if let Ok(RegionState::Allowed) = host.region(false) {
-                        on_region(bot, host, &RegionState::Allowed);
+                    if let Ok(RegionState::Allowed) = host.agent_region(&agent, false) {
+                        let agent_name = bot.agent_name(host, &agent);
+                        on_region(
+                            bot,
+                            host,
+                            &AgentRegion {
+                                agent,
+                                agent_name,
+                                state: RegionState::Allowed,
+                            },
+                        );
                     }
                 }
                 Ok(_) => {}
@@ -195,7 +209,7 @@ fn failed(bot: &mut Bot, host: &mut dyn Host, thread: Option<i64>, err: &TgError
     if err.topic_gone() {
         bot.store.general = None;
         bot.store.status_message = None;
-        bot.store.region_message = None;
+        bot.store.region_messages.clear();
         bot.general.shown = None;
         bot.save(host);
         ensure(bot, host);
@@ -214,7 +228,7 @@ fn failed(bot: &mut Bot, host: &mut dyn Host, thread: Option<i64>, err: &TgError
 /// What the bot does, in three short lines: after the binding, or when «Общее» is made again.
 fn welcome(bot: &mut Bot, host: &mut dyn Host) {
     let text = host.tr(
-        "Done: the bot is connected to Flux and answers only you.\nTo start a Claude session, write in «New chat» — the bot asks for the project.\nWhile the computer is locked, the questions of every session come here. Pin this topic to the top — only you can.",
+        "Done: the bot is connected to Flux and answers only you.\nTo start a session, write in «New chat» or send /new — the bot asks for the agent and project.\nWhile the computer is locked, the questions of every session come here. Pin this topic to the top — only you can.",
     );
     note(bot, host, &text);
 }
@@ -311,24 +325,30 @@ pub fn status_line(host: &dyn Host, session: &Session, title: &str) -> String {
     session_line(host, session, &escape(title))
 }
 
-/// A session's state after its label (HTML, escaped already): "🔵 <b>Fix</b> · flux — working".
+/// A session's state after its label (HTML, escaped already): "🔵 [Gemini] <b>Fix</b> · flux — working".
 pub fn session_line(host: &dyn Host, session: &Session, title: &str) -> String {
+    let prefix = if session.agent_name.trim().is_empty() {
+        String::new()
+    } else {
+        format!("[{}] ", escape(session.agent_name.trim()))
+    };
+    let label = format!("{prefix}{title}");
     if waits(session) {
-        format!("🟡 {}", trf(host, "{0} — waiting for an answer", &[&title]))
+        format!("🟡 {}", trf(host, "{0} — waiting for an answer", &[&label]))
     } else {
         match session.state {
             SessionState::Starting | SessionState::Working if session.mode == Mode::Plan => {
-                format!("🔵 {}", trf(host, "{0} — planning", &[&title]))
+                format!("🔵 {}", trf(host, "{0} — planning", &[&label]))
             }
             SessionState::Starting | SessionState::Working | SessionState::Waiting => {
-                format!("🔵 {}", trf(host, "{0} — working", &[&title]))
+                format!("🔵 {}", trf(host, "{0} — working", &[&label]))
             }
             SessionState::Idle | SessionState::Unloaded if session.unseen => {
                 let at = LocalTime::at(session.updated, host.utc_offset(session.updated)).hm();
-                format!("🟢 {}", trf(host, "{0} — done at {1}", &[&title, &at]))
+                format!("🟢 {}", trf(host, "{0} — done at {1}", &[&label, &at]))
             }
             SessionState::Idle | SessionState::Unloaded => {
-                format!("⚪ {}", trf(host, "{0} — idle", &[&title]))
+                format!("⚪ {}", trf(host, "{0} — idle", &[&label]))
             }
         }
     }
@@ -336,11 +356,11 @@ pub fn session_line(host: &dyn Host, session: &Session, title: &str) -> String {
 
 /// A message the user wrote in «Общее»: how to start a session.
 pub fn on_message(bot: &mut Bot, host: &mut dyn Host, _message: &Message) {
-    let text = host.tr("This topic shows what goes on in Flux. To start a session, write in «New chat» — the bot asks for the project.");
+    let text = host.tr("This topic shows what goes on in Flux. To start a session, write in «New chat» or send /new.");
     note(bot, host, &text);
 }
 
-/// A press of one of «Общее»'s own buttons: «Проверить снова» under the country's block.
+/// A press of one of «Общее»'s own buttons: «Проверить снова» under a country block.
 pub fn on_press(
     bot: &mut Bot,
     host: &mut dyn Host,
@@ -348,14 +368,27 @@ pub fn on_press(
     _key: u64,
     choice: &str,
 ) {
-    if choice != "region" {
+    let agent = if let Some(agent) = choice.strip_prefix("region:") {
+        agent.to_string()
+    } else if choice == "region" {
+        "claude".to_string()
+    } else {
         bot.answer_press(host, query, None);
         return;
-    }
-    match host.region(true) {
+    };
+    match host.agent_region(&agent, true) {
         Ok(RegionState::Allowed) => {
             bot.answer_press(host, query, None);
-            on_region(bot, host, &RegionState::Allowed);
+            let agent_name = bot.agent_name(host, &agent);
+            on_region(
+                bot,
+                host,
+                &AgentRegion {
+                    agent,
+                    agent_name,
+                    state: RegionState::Allowed,
+                },
+            );
         }
         Ok(RegionState::Checking) => {
             // The answer comes as an event.
@@ -445,44 +478,60 @@ fn woke(bot: &mut Bot, host: &mut dyn Host) {
     );
 }
 
-/// The country check now (on each connection): a block is told once.
+/// The country checks now (on each connection): each blocked agent is told once.
 pub fn check_region(bot: &mut Bot, host: &mut dyn Host) {
-    match host.region(false) {
-        Ok(state) => on_region(bot, host, &state),
+    match host.all_regions(false) {
+        Ok(regions) => {
+            for region in regions {
+                on_region(bot, host, &region);
+            }
+        }
         Err(err) => host.log(&format!("No country check: {err}")),
     }
 }
 
-/// The country check changed: blocked — Flux's sentence and «Проверить снова» (once while it
-/// lasts); allowed again — the same message says so, without the button.
-pub fn on_region(bot: &mut Bot, host: &mut dyn Host, state: &RegionState) {
+/// An agent's country check changed: blocked — Flux's sentence and «Проверить снова» (once while
+/// it lasts); allowed again — the same message says so, without the button.
+pub fn on_region(bot: &mut Bot, host: &mut dyn Host, region: &AgentRegion) {
     let (Some(chat), Some(general)) = (bot.chat(), bot.store.general) else {
         return;
     };
-    match state {
+    let agent = if region.agent.is_empty() {
+        "claude".to_string()
+    } else {
+        region.agent.clone()
+    };
+    match &region.state {
         RegionState::Blocked((_, sentence)) => {
-            if bot.store.region_message.is_some() || bot.general.region_sending {
+            if bot.store.region_messages.contains_key(&agent)
+                || bot.general.region_sending.contains(&agent)
+            {
                 return;
             }
-            bot.general.region_sending = true;
+            bot.general.region_sending.insert(agent.clone());
             let html = format!("⛔ {}", escape(sentence.trim()));
             let keyboard = vec![vec![Button::press(
                 &host.tr("Check Again"),
-                keys::encode(Kind::General, 0, "region"),
+                keys::encode(Kind::General, 0, &format!("region:{agent}")),
             )]];
             bot.call(
                 host,
                 telegram::send_message(chat, Some(general), &html, Some(&keyboard)),
                 Lane::Topic(general),
-                Purpose::new(Module::General, format!("region:{general}")),
+                Purpose::new(Module::General, format!("region:{general}:{agent}")),
             );
         }
         RegionState::Allowed => {
-            let Some(message) = bot.store.region_message.take() else {
+            let Some(message) = bot.store.region_messages.remove(&agent) else {
                 return;
             };
             bot.save(host);
-            let text = format!("✅ {}", host.tr("Claude works again."));
+            let name = if region.agent_name.trim().is_empty() {
+                bot.agent_name(host, &agent)
+            } else {
+                region.agent_name.trim().to_string()
+            };
+            let text = format!("✅ {}", trf(host, "{0} works again.", &[&name]));
             bot.call(
                 host,
                 telegram::edit_text(chat, message, &escape(&text), None),
@@ -496,30 +545,50 @@ pub fn on_region(bot: &mut Bot, host: &mut dyn Host, state: &RegionState) {
 
 /// The usage changed: kept for `/usage`; the limit reached — one line with when it resets.
 pub fn on_limits(bot: &mut Bot, host: &mut dyn Host, limits: UsageLimits) {
+    let agent = if limits.agent.is_empty() {
+        "claude".to_string()
+    } else {
+        limits.agent.clone()
+    };
+    let agent_name = if limits.agent_name.trim().is_empty() {
+        bot.agent_name(host, &agent)
+    } else {
+        limits.agent_name.trim().to_string()
+    };
     let rejected = limits.rejected;
     let resets = [&limits.five_hour, &limits.seven_day]
         .into_iter()
         .flatten()
+        .chain(
+            limits
+                .groups
+                .iter()
+                .flat_map(|g| [&g.five_hour, &g.seven_day].into_iter().flatten()),
+        )
         .max_by_key(|window| window.percent)
         .map(|window| window.resets_at);
     let now = (host.now_ms() / 1000) as i64;
-    bot.limits = Some(limits);
-    bot.limits_at = now;
-    if !rejected || bot.general.rejected {
-        bot.general.rejected = rejected;
+    bot.limits.insert(agent.clone(), (limits, now));
+    if !rejected {
+        bot.general.rejected.remove(&agent);
         return;
     }
-    bot.general.rejected = true;
+    if !bot.general.rejected.insert(agent) {
+        return;
+    }
     let text = match resets {
         Some(at) => format!(
             "⛔ {}",
             trf(
                 host,
-                "Claude's limit is reached — {0}",
-                &[&crate::commands::resets(host, at, now)]
+                "{0}'s limit is reached — {1}",
+                &[&agent_name, &crate::commands::resets(host, at, now)]
             )
         ),
-        None => format!("⛔ {}", host.tr("Claude's limit is reached.")),
+        None => format!(
+            "⛔ {}",
+            trf(host, "{0}'s limit is reached.", &[&agent_name])
+        ),
     };
     note(bot, host, &text);
 }
@@ -582,6 +651,8 @@ mod tests {
                 project: session.project.clone(),
                 title: String::new(),
                 head: None,
+                agent: session.agent.clone(),
+                agent_name: session.agent_name.clone(),
             });
         }
         for session in [working, waiting, done, idle, free] {
@@ -590,7 +661,7 @@ mod tests {
         sessions_changed(&mut bot, &mut host);
         assert_eq!(
             last_text(&host, "editMessageText"),
-            "<b>Now in Flux</b>\n🔵 Fix &lt;the&gt; parser — working\n🟡 api — waiting for an answer\n🟢 web — done at 14:32\n⚪ db — idle"
+            "<b>Now in Flux</b>\n🔵 [Claude] Fix &lt;the&gt; parser — working\n🟡 [Claude] api — waiting for an answer\n🟢 [Claude] web — done at 14:32\n⚪ [Claude] db — idle"
         );
         // Locked: the session without a topic that waits comes too, and the note.
         bot.system.screen_locked = true;
@@ -606,7 +677,10 @@ mod tests {
         host.now += LATEST_EVERY_MS;
         bot.on_timer(&mut host, timer);
         let text = last_text(&host, "editMessageText");
-        assert!(text.contains("🟡 free — waiting for an answer"), "{text}");
+        assert!(
+            text.contains("🟡 [Claude] free — waiting for an answer"),
+            "{text}"
+        );
         assert!(text.ends_with(
             "<i>The computer is locked — the questions of every session come here.</i>"
         ));
@@ -756,9 +830,12 @@ mod tests {
             "state".into(),
             serde_json::json!({ "bot": 77, "owner": { "id": 5, "name": "Egor (@egor)" } }),
         );
-        let blocked =
-            RegionState::Blocked(("RU".into(), "Claude isn't available in Russia.".into()));
-        host.region = blocked.clone();
+        let blocked = AgentRegion {
+            agent: "claude".into(),
+            agent_name: "Claude".into(),
+            state: RegionState::Blocked(("RU".into(), "Claude isn't available in Russia.".into())),
+        };
+        host.regions = vec![blocked.clone()];
         let mut bot = Bot::new(&host);
         bot.start(&mut host);
         settle(&mut bot, &mut host);
@@ -774,26 +851,30 @@ mod tests {
         assert_eq!(block.2["text"], "⛔ Claude isn't available in Russia.");
         assert_eq!(block.2["message_thread_id"], 500);
         let data = crate::testing::button(&block.2, "Check Again");
-        let message = bot.store.region_message.unwrap();
-        assert_eq!(host.storage["state"]["region_message"], message);
+        let message = *bot.store.region_messages.get("claude").unwrap();
+        assert_eq!(host.storage["state"]["region_messages"]["claude"], message);
         // The same block again: nothing new.
         let before = host.http.len();
         bot.on_claude(&mut host, crate::bot::ClaudeEvent::Region(blocked));
         assert_eq!(host.http.len(), before);
         // «Check Again»: still blocked — a toast; allowed — the message says so.
         bot.on_update(&mut host, crate::testing::press(1, message, 500, &data));
-        assert_eq!(host.claude.last().unwrap(), "region true");
+        assert_eq!(host.claude.last().unwrap(), "region claude true");
         assert_eq!(
             host.last_call("answerCallbackQuery").unwrap().1["text"],
             "Nothing has changed yet"
         );
-        host.region = RegionState::Allowed;
+        host.regions = vec![AgentRegion {
+            agent: "claude".into(),
+            agent_name: "Claude".into(),
+            state: RegionState::Allowed,
+        }];
         bot.on_update(&mut host, crate::testing::press(2, message, 500, &data));
         let (_, edit) = host.last_call("editMessageText").unwrap();
         assert_eq!(edit["message_id"], message);
         assert_eq!(edit["text"], "✅ Claude works again.");
         assert!(edit.get("reply_markup").is_none());
-        assert_eq!(bot.store.region_message, None);
+        assert!(!bot.store.region_messages.contains_key("claude"));
     }
 
     #[test]
@@ -801,12 +882,15 @@ mod tests {
         let (mut bot, mut host) = bound_bot();
         let before = host.http.len();
         let limits = |rejected| UsageLimits {
+            agent: "claude".into(),
+            agent_name: "Claude".into(),
             five_hour: Some(flux_plugin_api::remote::UsageWindow {
                 percent: 100,
                 resets_at: 1_795_000_000 + 1800,
             }),
             seven_day: None,
             rejected,
+            groups: Vec::new(),
         };
         bot.on_claude(&mut host, crate::bot::ClaudeEvent::Limits(limits(true)));
         bot.on_claude(&mut host, crate::bot::ClaudeEvent::Limits(limits(true)));

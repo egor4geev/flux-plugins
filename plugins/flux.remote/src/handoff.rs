@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use crate::bot::Bot;
 use crate::general::{folder_name, title_of};
-use crate::host::Host;
+use crate::host::{Host, trf};
 use crate::render::{RICH_LIMIT, cut, escape};
 use crate::store::Topic;
 use crate::telegram::{self, CallbackQuery, ForumTopic, Message, TgError};
@@ -77,17 +77,20 @@ fn opened(bot: &mut Bot, host: &mut dyn Host, session: &str, topic: ForumTopic) 
         return;
     };
     let thread = topic.message_thread_id;
+    let agent_name = found.agent_name.clone();
     bot.store.add_topic(Topic {
         thread,
         session: session.to_string(),
         project: found.project.clone(),
         title: topic.name,
         head: None,
+        agent: found.agent.clone(),
+        agent_name: agent_name.clone(),
     });
     bot.save(host);
     let lane = Lane::Topic(thread);
-    let first = newchat::head_html(host, &folder_name(&found.project), found.mode);
-    newchat::head_shows(bot, session, found.mode);
+    let first = newchat::head_html(host, &folder_name(&found.project), &agent_name, found.mode);
+    newchat::head_shows(bot, session, found.mode, &agent_name);
     bot.call(
         host,
         telegram::send_message(chat, Some(thread), &first, None),
@@ -95,10 +98,15 @@ fn opened(bot: &mut Bot, host: &mut dyn Host, session: &str, topic: ForumTopic) 
         Purpose::new(Module::Handoff, format!("first:{thread}")),
     );
     if let Some(answer) = last_answer(host, session) {
+        let agent_label = if agent_name.trim().is_empty() {
+            host.tr("Agent")
+        } else {
+            agent_name.trim().to_string()
+        };
         let markdown = format!(
             "{}\n\n<details>\n<summary>{}</summary>\n\n{}\n\n</details>",
             host.tr("Continuing the session from Flux."),
-            host.tr("Claude's last answer"),
+            trf(host, "{0}'s last answer", &[&agent_label]),
             cut(&answer, RICH_LIMIT - 1000)
         );
         bot.call(
@@ -303,7 +311,7 @@ mod tests {
                 _ => params["text"].as_str().unwrap().to_string(),
             })
             .collect();
-        assert_eq!(in_topic[0], "📁 <b>api</b> · Accept edits");
+        assert_eq!(in_topic[0], "📁 <b>api</b> · Claude · Accept edits");
         assert!(in_topic[1].starts_with("rich: Continuing the session from Flux.\n\n<details>\n<summary>Claude's last answer</summary>"));
         assert!(in_topic[1].contains("Migrations **0042–0044** are done."));
         assert_eq!(
@@ -312,7 +320,10 @@ mod tests {
         );
         let status = host.last_call("editMessageText").unwrap().1;
         assert!(
-            status["text"].as_str().unwrap().contains("⚪ api — idle"),
+            status["text"]
+                .as_str()
+                .unwrap()
+                .contains("⚪ [Claude] api — idle"),
             "«Общее» shows it"
         );
         // Again: a note in the same topic, no second topic.
@@ -340,6 +351,8 @@ mod tests {
             project: "/p/web".into(),
             title: "web".into(),
             head: None,
+            agent: "claude".into(),
+            agent_name: "Claude".into(),
         });
         continue_in_telegram(&mut bot, &mut host, "s1");
         let (id, _) = host.last_call("sendMessage").unwrap();

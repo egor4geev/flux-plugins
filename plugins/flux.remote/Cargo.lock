@@ -28,8 +28,8 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
 name = "flux-plugin-api"
-version = "0.6.0"
-source = "git+https://github.com/egor4geev/flux?rev=5da5bdba4b396cd0a8a9c26e269758eba860e110#5da5bdba4b396cd0a8a9c26e269758eba860e110"
+version = "0.7.0"
+source = "git+https://github.com/egor4geev/flux?rev=cf96567d5088bd21a09d92f241284e00445b3a04#cf96567d5088bd21a09d92f241284e00445b3a04"
 dependencies = [
  "serde",
  "serde_json",
@@ -38,7 +38,7 @@ dependencies = [
 
 [[package]]
 name = "flux-remote"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "flux-plugin-api",
  "getrandom",

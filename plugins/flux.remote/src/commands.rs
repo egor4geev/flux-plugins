@@ -31,7 +31,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use flux_plugin_api::remote::{Mode, Session, UsageLimits, UsageWindow};
+use flux_plugin_api::remote::{ContextUsage, Mode, Session, UsageLimits, UsageWindow};
 use flux_plugin_api::system::LocalTime;
 use serde_json::Value;
 
@@ -53,7 +53,9 @@ const TITLE_CHARS: usize = 28;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
+    New,
     Sessions,
+    Context,
     Rename,
     Delete,
     Mode,
@@ -62,12 +64,14 @@ pub enum Command {
 }
 
 /// The «/» menu: (command, what it does — translated).
-const COMMANDS: [(&str, Command, &str); 6] = [
+const COMMANDS: [(&str, Command, &str); 8] = [
+    ("new", Command::New, "New agent chat"),
     ("sessions", Command::Sessions, "Sessions in Flux"),
+    ("context", Command::Context, "Context window usage"),
     ("rename", Command::Rename, "Rename the session"),
     ("delete", Command::Delete, "Delete the session"),
     ("mode", Command::Mode, "The session's mode"),
-    ("usage", Command::Usage, "Claude's limits"),
+    ("usage", Command::Usage, "Agent limits"),
     ("settings", Command::Settings, "The bot's settings"),
 ];
 
@@ -138,10 +142,12 @@ pub fn on_message(bot: &mut Bot, host: &mut dyn Host, message: &Message) -> bool
     };
     bot.commands.renaming.remove(&thread);
     match command {
+        Command::New => crate::newchat::start_new_command(bot, host, thread),
         Command::Sessions => {
             let (html, keyboard) = sessions_page(bot, host, 0);
             send(bot, host, thread, &html, Some(&keyboard));
         }
+        Command::Context => context(bot, host, thread, session.as_deref()),
         Command::Rename => match session {
             Some(session) => {
                 let name = message.text.as_deref().map(argument).unwrap_or_default();
@@ -455,12 +461,15 @@ fn mode_pressed(
         }
         "bypass" => {
             bot.answer_press(host, query, None);
+            let agent = bot.session_agent_or(host, session);
             let html = format!(
                 "<b>{}</b>\n{}",
                 escape(&host.tr("Turn on «No checks»?")),
-                escape(
-                    &host.tr("Claude will edit files and run commands without asking anything.")
-                )
+                escape(&trf(
+                    host,
+                    "{0} will edit files and run commands without asking anything.",
+                    &[&agent]
+                ))
             );
             let key = handoff::key_for(session);
             let keyboard = vec![vec![
@@ -506,39 +515,215 @@ fn mode_pressed(
     }
 }
 
-// --- /usage ---
+// --- /context ---
 
-fn usage(bot: &mut Bot, host: &mut dyn Host, thread: i64) {
-    let now = (host.now_ms() / 1000) as i64;
-    let asked = match host.limits() {
-        Ok(limits) => {
-            bot.limits = Some(limits);
-            bot.limits_at = now;
-            true
-        }
-        Err(err) => {
-            host.log(&format!("No limits: {err}"));
-            false
-        }
+fn context(bot: &mut Bot, host: &mut dyn Host, thread: i64, session: Option<&str>) {
+    let needs_refresh = match session {
+        Some(id) => bot
+            .sessions
+            .get(id)
+            .is_none_or(|found| found.context.is_none()),
+        None => bot.sessions.values().all(|found| found.context.is_none()),
     };
-    // The last known ones while none of their windows has reset.
-    let known = bot.limits.as_ref().filter(|limits| {
-        (limits.five_hour.is_some() || limits.seven_day.is_some())
-            && (asked || windows(limits).all(|(_, window)| window.resets_at > now))
-    });
-    let html = match known {
-        Some(limits) if asked => usage_html(host, limits, now),
-        Some(limits) => {
-            let at = LocalTime::at(bot.limits_at, host.utc_offset(bot.limits_at)).hm();
-            let note = trf(host, "Flux can't ask Claude Code now: as of {0}.", &[&at]);
-            format!("{}\n{}", usage_html(host, limits, now), escape(&note))
+    if needs_refresh && let Ok(fresh) = host.sessions() {
+        for item in fresh {
+            bot.sessions.insert(item.id.clone(), item);
         }
-        None => escape(&host.tr("Flux can't tell Claude's limits now.")),
+    }
+    let html = match session {
+        Some(id) => session_context_html(bot, host, id),
+        None => all_context_html(bot, host),
     };
     send(bot, host, thread, &html, None);
 }
 
-/// The windows there are: (their name, the window).
+fn session_context_html(bot: &Bot, host: &dyn Host, session_id: &str) -> String {
+    let Some(found) = bot.sessions.get(session_id) else {
+        return escape(&host.tr("This session is closed in Flux"));
+    };
+    let title = bot
+        .store
+        .topic_by_session(session_id)
+        .map(|topic| topic.title.clone())
+        .filter(|title| !title.is_empty())
+        .unwrap_or_else(|| title_of(found));
+    let mut header = format!("<b>{}</b>", escape(&title));
+    let agent = bot.session_agent(session_id);
+    if !agent.is_empty() {
+        header.push_str(&format!(" · {}", escape(&agent)));
+    }
+    if let Some(model) = found
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+    {
+        header.push_str(&format!(" · <code>{}</code>", escape(model)));
+    }
+    let Some(ctx) = &found.context else {
+        return format!(
+            "{header}\n{}",
+            escape(&host.tr("Context usage isn't reported for this session yet."))
+        );
+    };
+    let mut lines = vec![header, context_meter_html(host, ctx)];
+    if ctx.percent >= 80 {
+        lines.push(format!(
+            "<i>{}</i>",
+            escape(&host.tr("Context is almost full — consider /compact or starting a new chat."))
+        ));
+    }
+    lines.join("\n")
+}
+
+fn all_context_html(bot: &Bot, host: &dyn Host) -> String {
+    let mut list: Vec<&Session> = bot
+        .sessions
+        .values()
+        .filter(|found| found.context.is_some())
+        .collect();
+    if list.is_empty() {
+        return escape(&host.tr(
+            "No active session reports context usage yet. Send /context in a session's topic.",
+        ));
+    }
+    list.sort_by(|a, b| b.updated.cmp(&a.updated).then_with(|| a.id.cmp(&b.id)));
+    let mut lines = vec![format!("<b>{}</b>", escape(&host.tr("Context usage")))];
+    for found in list {
+        let Some(ctx) = &found.context else {
+            continue;
+        };
+        let title = bot
+            .store
+            .topic_by_session(&found.id)
+            .map(|topic| topic.title.clone())
+            .filter(|title| !title.is_empty())
+            .unwrap_or_else(|| title_of(found));
+        let prefix = if found.agent_name.trim().is_empty() {
+            String::new()
+        } else {
+            format!("[{}] ", escape(found.agent_name.trim()))
+        };
+        let model = found
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(|m| format!(" · <code>{}</code>", escape(m)))
+            .unwrap_or_default();
+        lines.push(format!(
+            "{prefix}<b>{}</b>{model} — <b>{}%</b> ({} / {})",
+            escape(&title),
+            ctx.percent,
+            fmt_tokens(ctx.used),
+            fmt_tokens(ctx.max),
+        ));
+    }
+    lines.join("\n")
+}
+
+fn context_meter_html(host: &dyn Host, ctx: &ContextUsage) -> String {
+    let filled = ((u16::from(ctx.percent.min(100)) * 10 + 50) / 100) as usize;
+    let bar: String = "▓".repeat(filled) + &"░".repeat(10 - filled);
+    format!(
+        "{bar} <b>{}%</b> · {} / {} {}",
+        ctx.percent,
+        fmt_tokens(ctx.used),
+        fmt_tokens(ctx.max),
+        escape(&host.tr("tokens")),
+    )
+}
+
+pub fn fmt_tokens(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if n >= 10_000 {
+        format!("{}k", (n + 500) / 1_000)
+    } else if n >= 1_000 {
+        format!("{:.1}k", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
+    }
+}
+
+// --- /usage ---
+
+fn usage(bot: &mut Bot, host: &mut dyn Host, thread: i64) {
+    let now = (host.now_ms() / 1000) as i64;
+    let fresh = match host.all_limits() {
+        Ok(list) => {
+            let mut non_empty = Vec::new();
+            for item in list {
+                if has_any_window(&item) {
+                    let key = if item.agent.is_empty() {
+                        "claude".to_string()
+                    } else {
+                        item.agent.clone()
+                    };
+                    bot.limits.insert(key, (item.clone(), now));
+                    non_empty.push(item);
+                }
+            }
+            non_empty
+        }
+        Err(err) => {
+            host.log(&format!("No limits: {err}"));
+            Vec::new()
+        }
+    };
+    let html = if !fresh.is_empty() {
+        fresh
+            .iter()
+            .map(|limits| usage_html(host, limits, now))
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    } else {
+        let cached: Vec<(&UsageLimits, i64)> = bot
+            .limits
+            .values()
+            .filter(|(limits, _)| {
+                has_any_window(limits) && all_windows(limits).all(|window| window.resets_at > now)
+            })
+            .map(|(limits, at)| (limits, *at))
+            .collect();
+        if cached.is_empty() {
+            escape(&host.tr("Flux can't tell agent limits now."))
+        } else {
+            cached
+                .into_iter()
+                .map(|(limits, at)| {
+                    let hm = LocalTime::at(at, host.utc_offset(at)).hm();
+                    let note = trf(host, "Flux can't refresh limits now: as of {0}.", &[&hm]);
+                    format!("{}\n{}", usage_html(host, limits, now), escape(&note))
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        }
+    };
+    send(bot, host, thread, &html, None);
+}
+
+fn has_any_window(limits: &UsageLimits) -> bool {
+    limits.five_hour.is_some()
+        || limits.seven_day.is_some()
+        || limits
+            .groups
+            .iter()
+            .any(|group| group.five_hour.is_some() || group.seven_day.is_some())
+}
+
+fn all_windows(limits: &UsageLimits) -> impl Iterator<Item = &UsageWindow> {
+    [limits.five_hour.as_ref(), limits.seven_day.as_ref()]
+        .into_iter()
+        .flatten()
+        .chain(limits.groups.iter().flat_map(|group| {
+            [group.five_hour.as_ref(), group.seven_day.as_ref()]
+                .into_iter()
+                .flatten()
+        }))
+}
+
+/// Top-level windows: (template, window).
 fn windows(limits: &UsageLimits) -> impl Iterator<Item = (&'static str, &UsageWindow)> {
     [
         ("5 hours: {0}", limits.five_hour.as_ref()),
@@ -548,22 +733,49 @@ fn windows(limits: &UsageLimits) -> impl Iterator<Item = (&'static str, &UsageWi
     .filter_map(|(name, window)| window.map(|window| (name, window)))
 }
 
-/// «<b>Лимиты Claude</b>», «5 часов: 42%, сброс в 19:00», «7 дней: лимит исчерпан, сброс в пт,
-/// 12:00» (the fullest window, when Claude refuses).
+/// «<b>Лимиты Claude</b>» / «<b>Лимиты Gemini</b>», with either quota groups or 5h/7d windows.
 fn usage_html(host: &dyn Host, limits: &UsageLimits, now: i64) -> String {
-    let fullest = windows(limits)
-        .map(|(_, window)| window.percent)
+    let agent_name = if limits.agent_name.trim().is_empty() {
+        host.tr("Agent")
+    } else {
+        limits.agent_name.trim().to_string()
+    };
+    let fullest = all_windows(limits)
+        .map(|window| window.percent)
         .max()
         .unwrap_or_default();
-    let mut lines = vec![format!("<b>{}</b>", escape(&host.tr("Claude's limits")))];
-    for (name, window) in windows(limits) {
+    let heading = trf(host, "{0}'s limits", &[&agent_name]);
+    let mut lines = vec![format!("<b>{}</b>", escape(&heading))];
+    let format_window = |window: &UsageWindow| -> String {
         let used = if limits.rejected && window.percent == fullest {
             host.tr("limit reached")
         } else {
             format!("{}%", window.percent)
         };
-        let value = format!("{used}, {}", resets(host, window.resets_at, now));
-        lines.push(escape(&trf(host, name, &[&value])));
+        format!("{used}, {}", resets(host, window.resets_at, now))
+    };
+    let has_groups = limits
+        .groups
+        .iter()
+        .any(|group| group.five_hour.is_some() || group.seven_day.is_some());
+    if has_groups {
+        for group in &limits.groups {
+            match (&group.five_hour, &group.seven_day) {
+                (Some(w), None) | (None, Some(w)) => {
+                    lines.push(escape(&format!("{}: {}", group.name, format_window(w))));
+                }
+                (Some(five), Some(seven)) => {
+                    lines.push(format!("<i>{}</i>", escape(&group.name)));
+                    lines.push(escape(&trf(host, "5 hours: {0}", &[&format_window(five)])));
+                    lines.push(escape(&trf(host, "7 days: {0}", &[&format_window(seven)])));
+                }
+                (None, None) => {}
+            }
+        }
+    } else {
+        for (name, window) in windows(limits) {
+            lines.push(escape(&trf(host, name, &[&format_window(window)])));
+        }
     }
     lines.join("\n")
 }
@@ -720,7 +932,7 @@ mod tests {
         assert_eq!(params["scope"], json!({ "type": "chat", "chat_id": OWNER }));
         assert_eq!(
             params["commands"][0],
-            json!({ "command": "sessions", "description": "Sessions in Flux" })
+            json!({ "command": "new", "description": "New agent chat" })
         );
         let names: Vec<&str> = params["commands"]
             .as_array()
@@ -730,7 +942,9 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            ["sessions", "rename", "delete", "mode", "usage", "settings"],
+            [
+                "new", "sessions", "context", "rename", "delete", "mode", "usage", "settings"
+            ],
             "no /stop"
         );
     }
@@ -771,7 +985,7 @@ mod tests {
         let list = &calls[0].1;
         assert_eq!(
             list["text"],
-            "<b>Sessions in Flux</b>\n🟡 <b>Migrations</b> · Migrations — waiting for an answer\n🔵 <b>Parser</b> · Parser — working"
+            "<b>Sessions in Flux</b>\n🟡 [Claude] <b>Migrations</b> · Migrations — waiting for an answer\n🔵 [Claude] <b>Parser</b> · Parser — working"
         );
         assert_eq!(
             buttons(list),
@@ -789,7 +1003,7 @@ mod tests {
         assert_eq!(calls[0].0, "answerCallbackQuery");
         assert_eq!(calls[0].1["text"], "The topic is at the top of the list");
         assert_eq!(calls[1].1["message_thread_id"], 77);
-        assert_eq!(calls[1].1["text"], "📍 🔵 Parser — working");
+        assert_eq!(calls[1].1["text"], "📍 🔵 [Claude] Parser — working");
         assert_eq!(calls[1].1["disable_notification"], true);
     }
 
@@ -948,7 +1162,7 @@ mod tests {
             .iter()
             .find(|(_, params)| params["message_id"] == 555)
             .unwrap();
-        assert_eq!(head.1["text"], "📁 <b>project</b> · Plan");
+        assert_eq!(head.1["text"], "📁 <b>project</b> · Claude · Plan");
         assert!(
             calls
                 .iter()
@@ -973,7 +1187,7 @@ mod tests {
         assert!(
             calls
                 .iter()
-                .any(|(_, params)| params["text"] == "📁 <b>project</b> · No checks")
+                .any(|(_, params)| params["text"] == "📁 <b>project</b> · Claude · No checks")
         );
         // Outside a session's topic: where it works.
         bot.on_update(&mut host, user_message(6, Some(GENERAL), "/mode"));
@@ -1000,10 +1214,12 @@ mod tests {
         };
         assert_eq!(
             usage(&mut bot, &mut host, &mut tg, 1),
-            "Flux can't tell Claude's limits now."
+            "Flux can't tell agent limits now."
         );
         // NOW_S is a Wednesday, 11:06 UTC (the fake's zone).
-        host.limits = Some(UsageLimits {
+        let claude_limits = UsageLimits {
+            agent: "claude".into(),
+            agent_name: "Claude".into(),
             five_hour: Some(UsageWindow {
                 percent: 42,
                 resets_at: NOW_S + 3600,
@@ -1013,13 +1229,15 @@ mod tests {
                 resets_at: NOW_S + 3 * 86_400,
             }),
             rejected: false,
-        });
+            groups: Vec::new(),
+        };
+        host.limits = vec![claude_limits.clone()];
         assert_eq!(
             usage(&mut bot, &mut host, &mut tg, 2),
             "<b>Claude's limits</b>\n5 hours: 42%, resets at 12:06\n7 days: 13%, resets Sat at 11:06"
         );
-        // An event is kept, yet Flux is asked again: Claude may have worked elsewhere since.
-        let mut full = host.limits.unwrap();
+        // An event is kept, yet Flux is asked again: the agent may have worked elsewhere since.
+        let mut full = claude_limits;
         full.five_hour = Some(UsageWindow {
             percent: 100,
             resets_at: NOW_S + 1800,
@@ -1035,16 +1253,115 @@ mod tests {
             3
         );
         // Flux can't ask: the last known ones, with their time, while their windows last.
-        host.limits = None;
+        host.limits.clear();
         assert_eq!(
             usage(&mut bot, &mut host, &mut tg, 4),
             "<b>Claude's limits</b>\n5 hours: 42%, resets at 12:06\n7 days: 13%, resets Sat at 11:06\n\
-             Flux can't ask Claude Code now: as of 11:06."
+             Flux can't refresh limits now: as of 11:06."
         );
         host.now += 3600 * 1000;
         assert_eq!(
             usage(&mut bot, &mut host, &mut tg, 5),
-            "Flux can't tell Claude's limits now."
+            "Flux can't tell agent limits now."
+        );
+    }
+
+    #[test]
+    fn usage_shows_multiple_agents_with_quota_groups() {
+        let mut host = FakeHost::default();
+        let mut bot = bound_bot(&mut host);
+        let mut tg = Telegram::default();
+        host.limits = vec![
+            UsageLimits {
+                agent: "claude".into(),
+                agent_name: "Claude".into(),
+                five_hour: Some(UsageWindow {
+                    percent: 42,
+                    resets_at: NOW_S + 3600,
+                }),
+                seven_day: None,
+                rejected: false,
+                groups: Vec::new(),
+            },
+            UsageLimits {
+                agent: "gemini".into(),
+                agent_name: "Gemini".into(),
+                five_hour: Some(UsageWindow {
+                    percent: 60,
+                    resets_at: NOW_S + 7200,
+                }),
+                seven_day: None,
+                rejected: false,
+                groups: vec![
+                    flux_plugin_api::remote::UsageGroup {
+                        name: "Gemini Models".into(),
+                        five_hour: Some(UsageWindow {
+                            percent: 25,
+                            resets_at: NOW_S + 7200,
+                        }),
+                        seven_day: None,
+                    },
+                    flux_plugin_api::remote::UsageGroup {
+                        name: "Claude and GPT models".into(),
+                        five_hour: Some(UsageWindow {
+                            percent: 60,
+                            resets_at: NOW_S + 7200,
+                        }),
+                        seven_day: None,
+                    },
+                ],
+            },
+        ];
+        bot.on_update(&mut host, user_message(1, Some(GENERAL), "/usage"));
+        let flushed = tg.flush(&mut bot, &mut host);
+        let calls = without_status(&bot, flushed);
+        let text = calls.last().unwrap().1["text"].as_str().unwrap();
+        assert!(
+            text.contains("<b>Claude's limits</b>\n5 hours: 42%"),
+            "{text}"
+        );
+        assert!(
+            text.contains("<b>Gemini's limits</b>\nGemini Models: 25%"),
+            "{text}"
+        );
+        assert!(text.contains("Claude and GPT models: 60%"), "{text}");
+    }
+
+    #[test]
+    fn context_command_reports_session_and_general_usage() {
+        let mut host = FakeHost::default();
+        let mut bot = bot_with_topic(&mut host, 77, "s1");
+        let mut tg = Telegram::default();
+        let mut gem =
+            crate::testing::session_for("gemini", "Gemini", "s1", "/work/flux", SessionState::Idle);
+        gem.title = "Refactor hub".into();
+        gem.model = Some("gemini-3-pro".into());
+        gem.context = Some(ContextUsage {
+            used: 170_000,
+            max: 200_000,
+            percent: 85,
+        });
+        bot.sessions.insert("s1".into(), gem);
+        bot.on_update(&mut host, user_message(1, Some(77), "/context"));
+        let flushed = tg.flush(&mut bot, &mut host);
+        let calls = without_status(&bot, flushed);
+        let text = calls.last().unwrap().1["text"].as_str().unwrap();
+        assert!(
+            text.contains("<b>Refactor hub</b> · Gemini · <code>gemini-3-pro</code>"),
+            "{text}"
+        );
+        assert!(text.contains("<b>85%</b> · 170k / 200k tokens"), "{text}");
+        assert!(text.contains("almost full"), "{text}");
+
+        // In General: summary across live sessions reporting context.
+        bot.on_update(&mut host, user_message(2, Some(GENERAL), "/context"));
+        let flushed = tg.flush(&mut bot, &mut host);
+        let calls = without_status(&bot, flushed);
+        let text = calls.last().unwrap().1["text"].as_str().unwrap();
+        assert!(text.contains("<b>Context usage</b>"), "{text}");
+        assert!(
+            text.contains("[Gemini] <b>Refactor hub</b> · <code>gemini-3-pro</code> — <b>85%</b> (170k / 200k)"),
+            "{text}"
         );
     }
 }

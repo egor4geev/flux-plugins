@@ -111,6 +111,13 @@ impl Cache {
         fs::metadata(self.path(name)?).ok()?.modified().ok()
     }
 
+    /// Removes the cached file under `name` if it exists (used when local mutations invalidate it).
+    pub fn remove(&self, name: &str) {
+        if let Some(path) = self.path(name) {
+            let _ = fs::remove_file(path);
+        }
+    }
+
     /// Keeps the newest `keep` files whose names start with `prefix`.
     pub fn prune(&self, prefix: &str, keep: usize) {
         let Some(dir) = &self.dir else {

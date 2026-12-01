@@ -31,8 +31,9 @@
 
 use std::collections::BTreeMap;
 
+use flux_plugin_api::agents::AgentInfo;
 use flux_plugin_api::remote::{
-    RegionState, Request, Session, Steps, SystemEvent, SystemState, TextUpdate, TurnSummary,
+    AgentRegion, Request, Session, Steps, SystemEvent, SystemState, TextUpdate, TurnSummary,
     UsageLimits,
 };
 use flux_plugin_api::settings::Tone;
@@ -49,7 +50,7 @@ use crate::{
     task, turn,
 };
 
-/// Claude's events, as the SDK brings them (`lib.rs` turns `Event`s into these).
+/// Agent and system events, as the SDK brings them (`lib.rs` turns `Event`s into these).
 #[derive(Clone, Debug)]
 pub enum ClaudeEvent {
     Session(Session),
@@ -61,10 +62,12 @@ pub enum ClaudeEvent {
     TurnEnded(String, TurnSummary),
     Failed(String, String),
     Limits(UsageLimits),
-    Region(RegionState),
+    Region(AgentRegion),
     System(SystemEvent),
-    /// The plugin's action in the Claude console: (the action's id, the session).
+    /// The plugin's action in the Agents console: (the action's id, the session).
     Action(String, String),
+    /// Available agents or the default agent changed in Flux.
+    AgentsChanged,
 }
 
 pub struct Bot {
@@ -73,13 +76,13 @@ pub struct Bot {
     /// The bot itself, once `getMe` answered.
     pub me: Option<Me>,
     pub connection: Connection,
+    /// Registered coding agents in Flux.
+    pub agents: Vec<AgentInfo>,
     /// Every session of Flux by id, the latest of each.
     pub sessions: BTreeMap<String, Session>,
     pub system: SystemState,
-    /// The subscription's usage as Flux told it last (`ClaudeLimits`, or `/usage` asked).
-    pub limits: Option<UsageLimits>,
-    /// When Flux told them: seconds since 1970-01-01 UTC.
-    pub limits_at: i64,
+    /// Per-agent subscription usage as Flux told it last: agent id → (limits, unix seconds).
+    pub limits: BTreeMap<String, (UsageLimits, i64)>,
     pub binding: binding::State,
     pub general: general::State,
     pub handoff: handoff::State,
@@ -100,13 +103,13 @@ impl Bot {
             store: Store::load(host),
             me: None,
             connection: Connection::NoToken,
+            agents: Vec::new(),
             sessions: BTreeMap::new(),
             system: SystemState {
                 screen_locked: false,
                 on_power: true,
             },
-            limits: None,
-            limits_at: 0,
+            limits: BTreeMap::new(),
             binding: Default::default(),
             general: Default::default(),
             handoff: Default::default(),
@@ -121,10 +124,11 @@ impl Bot {
         }
     }
 
-    /// The service started: watch Claude, read the sessions and the computer, connect the bot.
+    /// The service started: watch agents, read sessions, agents and system state, connect the bot.
     pub fn start(&mut self, host: &mut dyn Host) {
+        self.agents = host.agents();
         if let Err(err) = host.watch(true) {
-            host.log(&format!("Can't watch Claude's sessions: {err}"));
+            host.log(&format!("Can't watch agent sessions: {err}"));
         }
         if let Ok(sessions) = host.sessions() {
             self.sessions = sessions
@@ -140,6 +144,42 @@ impl Bot {
         binding::start(self, host);
         awake::update(self, host);
         inbox::clean(host);
+    }
+
+    /// Display name of the agent owning `session`, if known (empty when unknown).
+    pub fn session_agent(&self, session: &str) -> String {
+        if let Some(found) = self.sessions.get(session)
+            && !found.agent_name.trim().is_empty()
+        {
+            return found.agent_name.trim().to_string();
+        }
+        if let Some(topic) = self.store.topic_by_session(session)
+            && !topic.agent_name.trim().is_empty()
+        {
+            return topic.agent_name.trim().to_string();
+        }
+        String::new()
+    }
+
+    /// Display name of the agent owning `session`, falling back to translated `"Agent"`.
+    pub fn session_agent_or(&self, host: &dyn Host, session: &str) -> String {
+        let name = self.session_agent(session);
+        if name.is_empty() {
+            host.tr("Agent")
+        } else {
+            name
+        }
+    }
+
+    /// Display name of an agent id from the cached list (falling back to the id or `"Agent"`).
+    pub fn agent_name(&self, host: &dyn Host, id: &str) -> String {
+        if let Some(found) = self.agents.iter().find(|agent| agent.id == id) {
+            return found.name.clone();
+        }
+        if !id.trim().is_empty() {
+            return id.trim().to_string();
+        }
+        host.tr("Agent")
     }
 
     /// The owner's private chat; none — not bound yet.
@@ -382,7 +422,10 @@ impl Bot {
                 conversation::on_failed(self, host, &session, &error)
             }
             ClaudeEvent::Limits(limits) => general::on_limits(self, host, limits),
-            ClaudeEvent::Region(state) => general::on_region(self, host, &state),
+            ClaudeEvent::Region(region) => general::on_region(self, host, &region),
+            ClaudeEvent::AgentsChanged => {
+                self.agents = host.agents();
+            }
             ClaudeEvent::System(event) => {
                 let locked = self.system.screen_locked;
                 match event {

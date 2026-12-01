@@ -1,0 +1,18 @@
+{
+  "type": "object",
+  "properties": {
+    "key": {
+      "type": "string",
+      "description": "Task key in Yandex Tracker (for example, \"DE-1569\")."
+    },
+    "transition": {
+      "type": "string",
+      "description": "Transition id, target status key, or target status display name (from get_task's transitions list)."
+    },
+    "comment": {
+      "type": "string",
+      "description": "Optional Markdown comment to leave alongside the status change."
+    }
+  },
+  "required": ["key", "transition"]
+}

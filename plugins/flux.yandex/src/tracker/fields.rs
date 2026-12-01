@@ -7,9 +7,9 @@
 //! simple to change — a line, a number, a date, a person, one value of a list — can be changed from
 //! the card, as the main ones are.
 
-use flux_plugin_api::view::Tone;
 #[cfg(not(test))]
 use flux_plugin_api::tr;
+use flux_plugin_api::view::Tone;
 use serde_json::Value;
 
 #[cfg(test)]
@@ -144,7 +144,9 @@ pub fn other_fields(
         let Some(text) = field_text(value, meta, now, offset, language) else {
             continue;
         };
-        let name = meta.map(FieldMeta::display).unwrap_or_else(|| humanize(key));
+        let name = meta
+            .map(FieldMeta::display)
+            .unwrap_or_else(|| humanize(key));
         // An estimate or time spent is a duration: changed in Tracker, not as a line here.
         let duration = value
             .as_str()
@@ -153,9 +155,10 @@ pub fn other_fields(
         let (category_order, category) = match meta {
             Some(meta) if meta.is_local() => (i64::MAX - 1, String::new()),
             Some(meta) => match &meta.category {
-                Some(category) if !category.display.is_empty() => {
-                    (category_order(metas, &category.display), category.display.clone())
-                }
+                Some(category) if !category.display.is_empty() => (
+                    category_order(metas, &category.display),
+                    category.display.clone(),
+                ),
                 _ => (i64::MAX - 2, String::new()),
             },
             None => (i64::MAX, String::new()),
@@ -404,7 +407,10 @@ mod tests {
         }));
         assert_eq!(task.summary, "Ошибка входа");
         assert_eq!(task.other["start"], json!("2026-10-12"));
-        assert_eq!(task.other["64f1c0a2e4b0a1b2c3d4e5f6--team"], json!("Платформа"));
+        assert_eq!(
+            task.other["64f1c0a2e4b0a1b2c3d4e5f6--team"],
+            json!("Платформа")
+        );
         // What the card reads by name isn't kept twice.
         assert!(!task.other.contains_key("summary"));
     }
@@ -456,7 +462,10 @@ mod tests {
         assert_eq!(fields[7].id, "64f1c0a2e4b0a1b2c3d4e5f6--team");
         // What can be changed here: a person, a day, a line, a number, one of a list.
         let editable: Vec<bool> = fields.iter().map(|field| field.editable).collect();
-        assert_eq!(editable, [false, true, false, true, false, false, true, true, false]);
+        assert_eq!(
+            editable,
+            [false, true, false, true, false, false, true, true, false]
+        );
     }
 
     #[test]
@@ -485,16 +494,25 @@ mod tests {
         let text = |value: Value| field_text(&value, None, NOW, MSK, "en");
         assert_eq!(text(json!("2026-10-20")), Some("20 Oct".into()));
         assert_eq!(text(json!("2027-01-10")), Some("10 Jan 2027".into()));
-        assert_eq!(text(json!("2026-10-15T07:00:00.000+0000")), Some("today, 10:00".into()));
+        assert_eq!(
+            text(json!("2026-10-15T07:00:00.000+0000")),
+            Some("today, 10:00".into())
+        );
         assert_eq!(text(json!("P1W2DT3H30M")), Some("1w 2d 3h 30m".into()));
         assert_eq!(text(json!(2.5)), Some("2.5".into()));
         assert_eq!(text(json!(true)), Some("Yes".into()));
-        assert_eq!(text(json!("  first line\nsecond  ")), Some("first line second".into()));
+        assert_eq!(
+            text(json!("  first line\nsecond  ")),
+            Some("first line second".into())
+        );
         assert_eq!(
             text(json!({"id": "1", "key": "TRACK-100", "display": "Новая авторизация"})),
             Some("TRACK-100 · Новая авторизация".into())
         );
-        assert_eq!(text(json!({"id": "5", "display": "Вход 2.0"})), Some("Вход 2.0".into()));
+        assert_eq!(
+            text(json!({"id": "5", "display": "Вход 2.0"})),
+            Some("Вход 2.0".into())
+        );
         assert_eq!(
             text(json!([{"id": "1", "display": "Анна"}, {"id": "2", "display": "Олег"}])),
             Some("Анна, Олег".into())
@@ -521,6 +539,9 @@ mod tests {
     #[test]
     fn unknown_fields_are_named_by_their_id() {
         assert_eq!(humanize("qaEngineer"), "Qa engineer");
-        assert_eq!(humanize("6054ae5e2b8f8e3b4ff6c5ac--release_date"), "Release date");
+        assert_eq!(
+            humanize("6054ae5e2b8f8e3b4ff6c5ac--release_date"),
+            "Release date"
+        );
     }
 }

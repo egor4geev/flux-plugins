@@ -362,11 +362,21 @@ fn run(bot: &mut Bot, host: &mut dyn Host, key: u64, index: usize) {
     let Some(action) = task.actions.get(index).cloned() else {
         return;
     };
+    let agent = if step.chat.agent_chosen {
+        step.chat.agent_id().map(str::to_string)
+    } else {
+        action
+            .agent
+            .clone()
+            .filter(|id| !id.trim().is_empty())
+            .or_else(|| step.chat.agent_id().map(str::to_string))
+    };
     let run = TaskRun {
         source: task.source.clone(),
         key: task.key.clone(),
         action: action.id.clone(),
         project: step.chat.project.path.clone(),
+        agent,
     };
     match host.run_task(&run) {
         Ok(started) => {
@@ -407,6 +417,7 @@ fn start(bot: &mut Bot, host: &mut dyn Host, key: u64, task: Option<Task>) {
     let chat = step.chat.clone();
     let mut text = chat.text();
     let mut spec = NewSession {
+        agent: chat.agent_id().map(str::to_string),
         project: chat.project.path.clone(),
         images: chat.images.clone(),
         ..Default::default()
@@ -520,9 +531,18 @@ fn card(
     (html, rows)
 }
 
-/// «📁 <b>project</b>».
+/// «📁 <b>project</b> · Gemini» (or «📁 <b>project</b>» when no agent is picked yet).
 fn project_line(chat: &Chat) -> String {
-    format!("📁 <b>{}</b>", render::escape(&chat.project.name))
+    let agent = chat.agent_name().trim();
+    if agent.is_empty() {
+        format!("📁 <b>{}</b>", render::escape(&chat.project.name))
+    } else {
+        format!(
+            "📁 <b>{}</b> · {}",
+            render::escape(&chat.project.name),
+            render::escape(agent)
+        )
+    }
 }
 
 /// A screen of the step: the message edited into it, or a new one (its id comes back).
@@ -618,18 +638,21 @@ mod tests {
                     title: "Take to Work".into(),
                     plan: false,
                     start: true,
+                    agent: None,
                 },
                 TaskAction {
                     id: "plan".into(),
                     title: "Plan".into(),
                     plan: true,
                     start: false,
+                    agent: None,
                 },
                 TaskAction {
                     id: "dpt".into(),
                     title: "DPT".into(),
                     plan: true,
                     start: true,
+                    agent: None,
                 },
             ],
             source: "flux.tracker".into(),
@@ -724,14 +747,14 @@ mod tests {
             step["message_id"], 101,
             "the project's question becomes the step"
         );
-        assert_eq!(step["text"], "📁 <b>flux</b>\nStart from a task?");
+        assert_eq!(step["text"], "📁 <b>flux</b> · Claude\nStart from a task?");
         assert_eq!(
             buttons(step),
             vec![vec!["My tasks", "Find…"], vec!["No task"]]
         );
         bot.on_update(&mut host, press(3, 101, 80, &button(step, "My tasks")));
         let list = edits(&tg.flush(&mut bot, &mut host))[0].clone();
-        assert_eq!(list["text"], "📁 <b>flux</b>\nMy tasks");
+        assert_eq!(list["text"], "📁 <b>flux</b> · Claude\nMy tasks");
         let rows = buttons(&list);
         assert_eq!(rows.len(), 8, "six tasks, «More…», «Find…» and «No task»");
         assert_eq!(rows[0], vec!["PLAY-1 · Task 1"]);
@@ -744,7 +767,7 @@ mod tests {
         let card = edits(&tg.flush(&mut bot, &mut host))[0].clone();
         assert_eq!(
             card["text"],
-            "📁 <b>flux</b>\n<b>PLAY-8</b> · Task 8\n<i>Open</i>"
+            "📁 <b>flux</b> · Claude\n<b>PLAY-8</b> · Task 8\n<i>Open</i>"
         );
         assert_eq!(
             buttons(&card),
@@ -769,11 +792,11 @@ mod tests {
         let running = edits(&calls)[0].clone();
         assert_eq!(
             running["text"],
-            "📁 <b>flux</b>\n<b>PLAY-8</b> · Task 8\n<i>Open</i>\n\n⏳ «Take to Work» — this takes up to a minute…"
+            "📁 <b>flux</b> · Claude\n<b>PLAY-8</b> · Task 8\n<i>Open</i>\n\n⏳ «Take to Work» — this takes up to a minute…"
         );
         assert!(
             host.claude
-                .contains(&"run PLAY-8 work /work/flux".to_string())
+                .contains(&"run PLAY-8 work /work/flux @claude".to_string())
         );
         let topic = bot.store.topic_by_thread(80).unwrap();
         assert_eq!(topic.session, "s-run");
@@ -789,7 +812,7 @@ mod tests {
             .map(|params| params["text"].as_str().unwrap().to_string())
             .collect();
         assert!(
-            texts.contains(&"📁 <b>flux</b> · Ask".to_string()),
+            texts.contains(&"📁 <b>flux</b> · Claude · Ask".to_string()),
             "{texts:?}"
         );
         let note = calls
@@ -821,7 +844,7 @@ mod tests {
         let card = edits(&calls)[0].clone();
         assert_eq!(
             card["text"],
-            "📁 <b>flux</b>\n<b>PLAY-3</b> · Task 3\n<i>Open</i>"
+            "📁 <b>flux</b> · Claude\n<b>PLAY-3</b> · Task 3\n<i>Open</i>"
         );
         bot.on_update(&mut host, press(3, 101, 80, &button(&card, "Discuss")));
         let spec = host.started.last().unwrap().clone();
@@ -839,7 +862,7 @@ mod tests {
         assert!(
             edits(&calls)
                 .iter()
-                .any(|params| params["text"] == "📁 <b>flux</b> · Plan")
+                .any(|params| params["text"] == "📁 <b>flux</b> · Claude · Plan")
         );
         assert_eq!(
             bot.store.topic_by_thread(80).unwrap().title,
@@ -855,7 +878,10 @@ mod tests {
         let step = edits(&calls)[0].clone();
         bot.on_update(&mut host, press(3, 101, 80, &button(&step, "Find…")));
         let prompt = edits(&tg.flush(&mut bot, &mut host))[0].clone();
-        assert_eq!(prompt["text"], "📁 <b>flux</b>\nWrite a key or words");
+        assert_eq!(
+            prompt["text"],
+            "📁 <b>flux</b> · Claude\nWrite a key or words"
+        );
         bot.on_update(&mut host, user_message(4, Some(80), "task 5"));
         assert_eq!(host.claude.last().unwrap(), "tasks search task 5");
         let calls = tg.flush(&mut bot, &mut host);
@@ -867,7 +893,7 @@ mod tests {
             "the prompt's buttons go"
         );
         let found = edits(&calls)[0].clone();
-        assert_eq!(found["text"], "📁 <b>flux</b>\nFound for «task 5»");
+        assert_eq!(found["text"], "📁 <b>flux</b> · Claude\nFound for «task 5»");
         assert_eq!(
             buttons(&found),
             vec![vec!["PLAY-5 · Task 5"], vec!["Search again", "No task"]]
@@ -890,7 +916,7 @@ mod tests {
         let last = edits(&calls).last().unwrap().clone();
         assert_eq!(
             last["text"],
-            "📁 <b>flux</b>\n<b>PLAY-2</b> · Task 2\n<i>Open</i>\n\nCouldn't run «Plan»: Yandex Tracker didn't answer in a minute"
+            "📁 <b>flux</b> · Claude\n<b>PLAY-2</b> · Task 2\n<i>Open</i>\n\nCouldn't run «Plan»: Yandex Tracker didn't answer in a minute"
         );
         assert_eq!(buttons(&last), vec![vec!["Discuss", "No task"]]);
         assert!(bot.store.topic_by_thread(80).is_none());

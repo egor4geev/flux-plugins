@@ -72,8 +72,8 @@ pub fn priority_tag(priority: &Named) -> Option<(String, Tone)> {
 /// and tomorrow, muted otherwise.
 pub fn deadline_tag(deadline: &str, today: Day, language: &str) -> Option<(String, Tone)> {
     let (year, month, day) = time::parse_date(deadline)?;
-    let left = time::days_from_civil(year, month, day)
-        - time::days_from_civil(today.0, today.1, today.2);
+    let left =
+        time::days_from_civil(year, month, day) - time::days_from_civil(today.0, today.1, today.2);
     let tone = match left {
         ..0 => Tone::Error,
         0 | 1 => Tone::Warning,
@@ -87,8 +87,8 @@ pub fn deadline_tag(deadline: &str, today: Day, language: &str) -> Option<(Strin
 /// it is when it's near — "16 Oct · tomorrow", "8 Oct · overdue" (the tones of [`deadline_tag`]).
 pub fn deadline_value(deadline: &str, today: Day, language: &str) -> Option<(String, Tone)> {
     let (year, month, day) = time::parse_date(deadline)?;
-    let left = time::days_from_civil(year, month, day)
-        - time::days_from_civil(today.0, today.1, today.2);
+    let left =
+        time::days_from_civil(year, month, day) - time::days_from_civil(today.0, today.1, today.2);
     let date = time::day_month(year, month, day, today.0, language);
     Some(match left {
         ..0 => (trf("{0} · overdue", &[&date]), Tone::Error),
@@ -133,14 +133,26 @@ pub fn card_tags(
     if let Some(story_points) = issue.story_points {
         tags.push((trf("{0} SP", &[&points(story_points)]), Tone::Muted));
     }
-    let own: Vec<&String> = issue.tags.iter().filter(|tag| !tag.trim().is_empty()).collect();
+    let own: Vec<&String> = issue
+        .tags
+        .iter()
+        .filter(|tag| !tag.trim().is_empty())
+        .collect();
     let room = MAX_CARD_TAGS.saturating_sub(tags.len());
     if room > 0 && !own.is_empty() {
         let shown = own.len().min(MAX_OWN_TAGS).min(room);
         let hidden = own.len() - shown;
         // The "+N" takes a place of its own: one tag fewer when the rest doesn't fit.
-        let shown = if hidden > 0 && shown == room { shown - 1 } else { shown };
-        tags.extend(own[..shown].iter().map(|tag| (tag.to_string(), Tone::Muted)));
+        let shown = if hidden > 0 && shown == room {
+            shown - 1
+        } else {
+            shown
+        };
+        tags.extend(
+            own[..shown]
+                .iter()
+                .map(|tag| (tag.to_string(), Tone::Muted)),
+        );
         let hidden = own.len() - shown;
         if hidden > 0 {
             tags.push((format!("+{hidden}"), Tone::Dim));
@@ -225,40 +237,70 @@ pub fn card_fields(issue: &Issue, now: i64, offset: i32, language: &str) -> Vec<
         .as_deref()
         .and_then(|deadline| deadline_value(deadline, today, language))
         .unwrap_or((String::new(), Tone::Normal));
-    let queue = issue.queue.as_ref().map(|queue| {
-        match (&queue.key, queue.display.as_str()) {
+    let queue = issue
+        .queue
+        .as_ref()
+        .map(|queue| match (&queue.key, queue.display.as_str()) {
             (Some(key), display) if !display.is_empty() && display != key => {
                 format!("{display} · {key}")
             }
             (Some(key), _) => key.clone(),
             (None, display) => display.to_string(),
-        }
-    });
+        });
     [
-        Some(editable("assignee", tr("Assignee"), assignee, assignee_tone)),
+        Some(editable(
+            "assignee",
+            tr("Assignee"),
+            assignee,
+            assignee_tone,
+        )),
         Some(editable(
             "priority",
             tr("Priority"),
             named(&issue.priority).unwrap_or_default(),
             priority_tone,
         )),
-        Some(editable("type", tr("Type"), named(&issue.kind).unwrap_or_default(), Tone::Normal)),
-        Some(editable("deadline", tr("Deadline"), deadline, deadline_tone)),
+        Some(editable(
+            "type",
+            tr("Type"),
+            named(&issue.kind).unwrap_or_default(),
+            Tone::Normal,
+        )),
+        Some(editable(
+            "deadline",
+            tr("Deadline"),
+            deadline,
+            deadline_tone,
+        )),
         Some(editable(
             "story-points",
             tr("Story points"),
             issue.story_points.map(points).unwrap_or_default(),
             Tone::Normal,
         )),
-        Some(editable("sprint", tr("Sprint"), issue.sprint_name(), Tone::Normal)),
-        Some(editable("tags", tr("Tags"), issue.tags.join(", "), Tone::Normal)),
+        Some(editable(
+            "sprint",
+            tr("Sprint"),
+            issue.sprint_name(),
+            Tone::Normal,
+        )),
+        Some(editable(
+            "tags",
+            tr("Tags"),
+            issue.tags.join(", "),
+            Tone::Normal,
+        )),
         Some(editable(
             "components",
             tr("Components"),
             names(&issue.components),
             Tone::Normal,
         )),
-        shown("awaiting", tr("Awaiting reply from"), Some(names(&issue.pending_reply_from))),
+        shown(
+            "awaiting",
+            tr("Awaiting reply from"),
+            Some(names(&issue.pending_reply_from)),
+        ),
         shown("queue", tr("Queue"), queue),
         shown("author", tr("Author"), named(&issue.created_by)),
         shown(
@@ -325,9 +367,18 @@ mod tests {
     fn the_priority_is_loud_only_when_it_matters() {
         let tag = |key: &str, display: &str| priority_tag(&named("1", Some(key), display));
         assert_eq!(tag("normal", "Средний"), None);
-        assert_eq!(tag("critical", "Критичный"), Some(("Критичный".into(), Tone::Error)));
-        assert_eq!(tag("blocker", "Блокер"), Some(("Блокер".into(), Tone::Error)));
-        assert_eq!(tag("high", "Высокий"), Some(("Высокий".into(), Tone::Warning)));
+        assert_eq!(
+            tag("critical", "Критичный"),
+            Some(("Критичный".into(), Tone::Error))
+        );
+        assert_eq!(
+            tag("blocker", "Блокер"),
+            Some(("Блокер".into(), Tone::Error))
+        );
+        assert_eq!(
+            tag("high", "Высокий"),
+            Some(("Высокий".into(), Tone::Warning))
+        );
         assert_eq!(tag("minor", "Низкий"), Some(("Низкий".into(), Tone::Muted)));
     }
 
@@ -346,8 +397,14 @@ mod tests {
     fn a_cards_deadline_is_its_date() {
         let value = |date: &str| deadline_value(date, TODAY, "en").unwrap();
         assert_eq!(value("2026-10-20"), ("20 Oct".into(), Tone::Normal));
-        assert_eq!(value("2026-10-16"), ("16 Oct · tomorrow".into(), Tone::Warning));
-        assert_eq!(value("2026-10-15"), ("15 Oct · today".into(), Tone::Warning));
+        assert_eq!(
+            value("2026-10-16"),
+            ("16 Oct · tomorrow".into(), Tone::Warning)
+        );
+        assert_eq!(
+            value("2026-10-15"),
+            ("15 Oct · today".into(), Tone::Warning)
+        );
         assert_eq!(value("2026-10-08"), ("8 Oct · overdue".into(), Tone::Error));
         assert_eq!(value("2027-01-10").0, "10 Jan 2027");
     }
@@ -428,16 +485,22 @@ mod tests {
         let get = |id: &str| fields.iter().find(|field| field.id == id).cloned();
         assert_eq!(get("priority").unwrap().tone, Tone::Error);
         let assignee = get("assignee").unwrap();
-        assert_eq!((assignee.value.as_str(), assignee.tone), ("No assignee", Tone::Dim));
+        assert_eq!(
+            (assignee.value.as_str(), assignee.tone),
+            ("No assignee", Tone::Dim)
+        );
         assert_eq!(get("author").unwrap().value, "Игорь");
         assert_eq!(get("sprint").unwrap().value, "Спринт DE 2026_20");
-        assert_eq!(get("deadline").unwrap(), Field {
-            id: "deadline".into(),
-            name: "Deadline".into(),
-            value: "14 Oct · overdue".into(),
-            tone: Tone::Error,
-            editable: true,
-        });
+        assert_eq!(
+            get("deadline").unwrap(),
+            Field {
+                id: "deadline".into(),
+                name: "Deadline".into(),
+                value: "14 Oct · overdue".into(),
+                tone: Tone::Error,
+                editable: true,
+            }
+        );
         assert_eq!(get("tags").unwrap().value, "backend, bff");
         assert_eq!(get("components").unwrap().value, "АП 2.0");
         assert_eq!(get("queue").unwrap().value, "Research & Development · DE");

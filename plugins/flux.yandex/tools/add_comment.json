@@ -1,0 +1,14 @@
+{
+  "type": "object",
+  "properties": {
+    "key": {
+      "type": "string",
+      "description": "Task key in Yandex Tracker (for example, \"DE-1569\")."
+    },
+    "text": {
+      "type": "string",
+      "description": "Comment body in Markdown. The user will review and confirm it on a card before it is posted."
+    }
+  },
+  "required": ["key", "text"]
+}

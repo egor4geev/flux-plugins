@@ -4,15 +4,15 @@
 # PKCE); the organization is found by itself (Yandex 360) or entered — Yandex 360 or Yandex Cloud.
 id = "flux.yandex"
 name = "Yandex Tracker"
-version = "0.3.0"
-api = "0.6"
+version = "0.4.0"
+api = "0.7"
 authors = ["Egor Ageev"]
-description = "Yandex Tracker in Flux: the board of tasks, a task with its links, comments and history, your own Claude actions on a task — Take to Work moves it, makes its branch, opens its tabs and hands Claude your prompt at once; links to tasks in code, commits and Claude's chat."
+description = "Yandex Tracker in Flux: the board of tasks, a task with its links, comments and history, your own agent actions on a task — Take to Work moves it, makes its branch, opens its tabs and hands your agent your prompt at once; links to tasks in code, commits and agent chats."
 repository = "https://github.com/egor4geev/flux-plugins"
 icon = "icons/yandex.svg"
 wasm = "target/wasm32-wasip2/release/flux_yandex.wasm"
 # The user's tasks for other plugins — a bot on the phone: My Tasks, Open Task's search, a task with
-# its text and its Claude actions, and a run of one in a project's window, asking nothing.
+# its text and its agent actions, and a run of one in a project's window, asking nothing.
 task-source = true
 
 [permissions]
@@ -22,8 +22,8 @@ project = "write"
 network = ["oauth.yandex.ru", "login.yandex.ru", "api.tracker.yandex.net", "api360.yandex.net"]
 # The sign-in: Yandex ID returns to http://127.0.0.1:<port>/callback.
 server = true
-# Discuss and Plan with Claude: a session with the task.
-claude = true
+# Discuss and Plan with an agent: a session with the task.
+agent = true
 
 # Sign-in.
 [[commands]]
@@ -76,7 +76,7 @@ category = "Tracker"
 
 [[commands]]
 id = "discuss-task"
-title = "Discuss Task with Claude"
+title = "Discuss Task with {agent}"
 category = "Tracker"
 
 [[commands]]
@@ -117,6 +117,60 @@ location = "editor"
 
 [[status-items]]
 id = "active-task"
+
+# Agent MCP tools (src/tools.rs): exposed to every coding agent (Claude Code, Gemini, …) via
+# Flux's built-in MCP server (`flux`). Read tools run without prompts; write tools (`write = true`)
+# show a confirmation card in the chat before touching Tracker.
+
+[[tools]]
+name = "my_tasks"
+title = "My Tracker Tasks"
+description = "Lists Yandex Tracker tasks assigned to the signed-in user (using their My Tasks filter by default), along with their login, status, priority, type, sprint, and deadline. Call this first when the user asks about their tasks, what to work on next, or open issues."
+schema = "tools/my_tasks.json"
+
+[[tools]]
+name = "search_tasks"
+title = "Search Tracker Tasks"
+description = "Searches Yandex Tracker issues using Tracker Query Language (for example: \"Queue: DE AND Status: open\", \"Parent: DE-1569\", \"Sprint: current() AND Assignee: me()\") or by an explicit list of task keys. Supports pagination via page and per_page."
+schema = "tools/search_tasks.json"
+
+[[tools]]
+name = "get_task"
+title = "Read Tracker Task"
+description = "Reads a Yandex Tracker task in full by key (e.g. \"DE-1569\"): fields, description, URL, linked issues (parent/subtask/blocks/depends on), recent comments, and available status transitions with their IDs (needed for transition_task). Optionally includes recent changelog entries."
+schema = "tools/get_task.json"
+
+[[tools]]
+name = "list_boards"
+title = "Tracker Boards"
+description = "Lists all Yandex Tracker agile boards visible to the signed-in user with their IDs, names, favorite marks, and last updated dates. Use the returned board ID or name with get_board."
+schema = "tools/list_boards.json"
+
+[[tools]]
+name = "get_board"
+title = "Read Tracker Board"
+description = "Reads a Yandex Tracker board with its columns, active current sprint (for Scrum boards), other active sprints, and tasks grouped by column. Omit `board` to read the user's currently open or last-used board; set `only_mine: true` to see only the user's own cards."
+schema = "tools/get_board.json"
+
+[[tools]]
+name = "list_queues"
+title = "Tracker Queues"
+description = "Lists Yandex Tracker queues visible to the user (queue key and name), helpful before building Queue: queries in search_tasks or my_tasks."
+schema = "tools/list_queues.json"
+
+[[tools]]
+name = "add_comment"
+title = "Comment on Tracker Task"
+description = "Proposes posting a Markdown comment on a Yandex Tracker task. The comment is never posted automatically: Flux displays a confirmation card in the chat so the user can approve or decline it. Do not retry if declined."
+schema = "tools/add_comment.json"
+write = true
+
+[[tools]]
+name = "transition_task"
+title = "Change Tracker Task Status"
+description = "Proposes moving a Yandex Tracker task to another status via one of its available transitions (call get_task first to inspect valid transition IDs and target statuses), with an optional Markdown comment. Always shows a confirmation card in the chat before executing."
+schema = "tools/transition_task.json"
+write = true
 
 # Settings → the plugin: the account first — a line each for who is signed in and the organization,
 # with their buttons (the buttons' `argument` picks the flow: Other Ways, Change Organization).
@@ -170,7 +224,7 @@ argument = "organization"
 [[settings]]
 key = "claude"
 type = "section"
-title = "Claude actions"
+title = "Agent actions"
 description = "Buttons of a task's card; the board shows the one marked On the board. A prompt takes the task's {key}, {summary}, {description}, {url}, {status}, {type}, {priority}, {assignee}, {author}, {queue}, {deadline}, {sprint}, {parent}, {branch}, {links}, {comments}."
 
 [[settings]]
@@ -189,12 +243,17 @@ title = "Prompt"
 type = "text"
 
 [[settings.fields]]
+key = "agent"
+title = "Agent"
+type = "agent"
+
+[[settings.fields]]
 key = "mode"
-title = "Claude's mode"
+title = "Agent mode"
 type = "choice"
 default = "default"
 options = [
-    { value = "default", title = "As in Claude's settings" },
+    { value = "default", title = "As in the agent's settings" },
     { value = "plan", title = "Plan mode" },
 ]
 
@@ -246,7 +305,7 @@ Comments:
 key = "work"
 type = "section"
 title = "Take to work"
-description = "What an action that takes a task to work does before Claude gets the prompt."
+description = "What an action that takes a task to work does before the agent gets the prompt."
 
 [[settings]]
 key = "work-status"

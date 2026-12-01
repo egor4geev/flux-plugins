@@ -22,7 +22,7 @@ pub mod facts;
 pub mod fields;
 mod links;
 pub mod model;
-mod poll;
+pub(crate) mod poll;
 mod source;
 mod sync;
 mod window;
@@ -372,20 +372,43 @@ impl Tracker {
         self.render(auth);
     }
 
+    /// Available coding agents or the default agent changed: re-render the card if open.
+    pub fn agents_changed(&mut self, auth: &Auth) {
+        if self.shown && self.card.is_some() {
+            self.render(auth);
+        }
+    }
+
     /// The favorite action (`actions`, `favorite`; else the first one) on the task: the board's
-    /// button.
+    /// button. Opens Settings → Agents if no coding agent is enabled.
     pub fn run_favorite(&mut self, key: &str, auth: &Auth) {
+        let default = flux_plugin_api::agents::default();
+        let all = flux_plugin_api::agents::list();
         let actions = actions::actions();
         if let Some(action) = actions::favorite(&actions).cloned() {
+            if actions::resolve_agent(&action, default.as_ref(), &all).is_none() {
+                flux_plugin_api::agents::open_settings();
+                return;
+            }
             self.run_action(key, action, work::Caller::User, auth);
         }
     }
 
-    /// The favorite action's name, for the board's button ("Take to Work").
-    pub fn favorite_action_name(&self) -> String {
-        actions::favorite(&actions::actions())
-            .map(|action| action.title())
-            .unwrap_or_default()
+    /// The favorite action's label and icon for the board's card button.
+    pub fn favorite_action_button(&self) -> (String, String) {
+        let default = flux_plugin_api::agents::default();
+        let all = flux_plugin_api::agents::list();
+        let actions = actions::actions();
+        let Some(action) = actions::favorite(&actions) else {
+            return (String::new(), "agents".to_string());
+        };
+        match actions::resolve_agent(action, default.as_ref(), &all) {
+            Some(agent) => (action.button_title(Some(agent)), agent.icon.clone()),
+            None => (
+                flux_plugin_api::tr("Connect an agent…"),
+                "agents".to_string(),
+            ),
+        }
     }
 
     /// The keys of the tasks the Tracker changed since the last call (a transition, taking to
@@ -421,7 +444,7 @@ impl Tracker {
         Ok((issue, links, comments))
     }
 
-    fn mark_changed(&mut self, key: &str) {
+    pub(crate) fn mark_changed(&mut self, key: &str) {
         if !self.changed.iter().any(|known| known == key) {
             self.changed.push(key.to_string());
         }

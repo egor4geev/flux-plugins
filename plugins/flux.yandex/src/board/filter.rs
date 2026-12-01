@@ -134,7 +134,10 @@ pub struct BoardFilter {
 impl BoardFilter {
     /// Nothing is filtered.
     pub fn is_empty(&self) -> bool {
-        Facet::ALL.iter().all(|facet| self.chosen(*facet).is_empty()) && self.text.trim().is_empty()
+        Facet::ALL
+            .iter()
+            .all(|facet| self.chosen(*facet).is_empty())
+            && self.text.trim().is_empty()
     }
 
     pub fn chosen(&self, facet: Facet) -> &[Choice] {
@@ -261,7 +264,12 @@ pub struct FacetValue {
 /// The values of a facet on the board's tasks, with how many tasks have each — and the chosen
 /// values no task has now (to take them away). In an order that reads: for people, the user first
 /// and No assignee last; priorities from the loudest; the rest by name.
-pub fn options(tasks: &[Issue], facet: Facet, chosen: &[Choice], me: Option<&Me>) -> Vec<FacetValue> {
+pub fn options(
+    tasks: &[Issue],
+    facet: Facet,
+    chosen: &[Choice],
+    me: Option<&Me>,
+) -> Vec<FacetValue> {
     let mut found: Vec<FacetValue> = Vec::new();
     for task in tasks {
         for (key, name) in facet.values(task) {
@@ -364,22 +372,28 @@ mod tests {
 
     fn tasks() -> Vec<Issue> {
         vec![
-            task(json!({"key": "TRACK-142", "summary": "Ошибка входа через SSO",
+            task(
+                json!({"key": "TRACK-142", "summary": "Ошибка входа через SSO",
                         "assignee": {"id": "1", "display": "Егор Агеев"},
                         "type": {"id": "1", "key": "bug", "display": "Ошибка"},
                         "priority": {"id": "4", "key": "critical", "display": "Критичный"},
                         "tags": ["sso", "auth"],
-                        "components": [{"id": "11", "display": "Авторизация"}]})),
-            task(json!({"key": "TRACK-130", "summary": "Таймауты выгрузки отчётов",
+                        "components": [{"id": "11", "display": "Авторизация"}]}),
+            ),
+            task(
+                json!({"key": "TRACK-130", "summary": "Таймауты выгрузки отчётов",
                         "assignee": {"id": "2", "display": "Анна Петрова"},
                         "type": {"id": "1", "key": "bug", "display": "Ошибка"},
                         "priority": {"id": "5", "key": "major", "display": "Высокий"},
                         "tags": ["export", "backend"],
-                        "components": [{"id": "13", "display": "Отчёты"}]})),
-            task(json!({"key": "TRACK-155", "summary": "Повторы в клиенте платежей",
+                        "components": [{"id": "13", "display": "Отчёты"}]}),
+            ),
+            task(
+                json!({"key": "TRACK-155", "summary": "Повторы в клиенте платежей",
                         "type": {"id": "2", "key": "task", "display": "Задача"},
                         "priority": {"id": "3", "key": "normal", "display": "Средний"},
-                        "tags": ["backend"]})),
+                        "tags": ["backend"]}),
+            ),
         ]
     }
 
@@ -438,7 +452,11 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            [("Егор Агеев", 1, true), ("Анна Петрова", 1, false), ("No assignee", 1, false)]
+            [
+                ("Егор Агеев", 1, true),
+                ("Анна Петрова", 1, false),
+                ("No assignee", 1, false)
+            ]
         );
         let priorities: Vec<String> = options(&tasks, Facet::Priority, &[], None)
             .into_iter()
@@ -464,7 +482,10 @@ mod tests {
             name: "qa".into(),
         }];
         let tags = options(&tasks, Facet::Tags, &gone, None);
-        assert!(tags.iter().any(|option| option.key == "qa" && option.count == 0));
+        assert!(
+            tags.iter()
+                .any(|option| option.key == "qa" && option.count == 0)
+        );
     }
 
     #[test]
@@ -479,7 +500,10 @@ mod tests {
         assert_eq!(filter.chip(Facet::Tags), "Tags: sso +2");
         filter.text = " login ".into();
         assert_eq!(filter.describe(), "Анна Петрова · sso, auth, qa · «login»");
-        assert_eq!(suggested_name(&filter), "Анна Петрова · sso, auth, qa · «login»");
+        assert_eq!(
+            suggested_name(&filter),
+            "Анна Петрова · sso, auth, qa · «login»"
+        );
         assert_eq!(suggested_name(&BoardFilter::default()), "My filter");
         // The same filter whatever order its values were chosen in.
         let mut other = BoardFilter::default();

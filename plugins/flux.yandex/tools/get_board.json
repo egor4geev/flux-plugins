@@ -1,0 +1,17 @@
+{
+  "type": "object",
+  "properties": {
+    "board": {
+      "type": "string",
+      "description": "Board id (e.g. \"85\") or name from list_boards. Omit to read the board currently open or chosen last in Flux."
+    },
+    "sprint": {
+      "type": "string",
+      "description": "Optional sprint id or name. Omit to use the active current sprint for Scrum boards (or all board tasks for Kanban boards). Pass \"all\" to ignore sprint filtering."
+    },
+    "only_mine": {
+      "type": "boolean",
+      "description": "When true, returns only tasks assigned to the signed-in user (default false)."
+    }
+  }
+}

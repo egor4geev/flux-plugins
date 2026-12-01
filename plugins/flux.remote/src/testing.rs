@@ -5,9 +5,10 @@
 
 use std::collections::BTreeMap;
 
+use flux_plugin_api::agents::AgentInfo;
 use flux_plugin_api::remote::{
-    Awake, Mode, Project, RegionState, Response, RollbackCheck, Session, SessionState, SystemState,
-    TranscriptItem, UsageLimits,
+    AgentRegion, Awake, Mode, Project, RegionState, Response, RollbackCheck, Session, SessionState,
+    SystemState, TranscriptItem, UsageLimits,
 };
 use flux_plugin_api::settings::Tone;
 use flux_plugin_api::tasks::{Task, TaskRun, TaskStarted};
@@ -37,12 +38,14 @@ pub struct FakeHost {
     /// Flux's notifications: their titles.
     pub notices: Vec<String>,
     pub windows: Vec<ToWindow>,
+    /// Registered coding agents returned by `agents()` (default: single enabled Claude).
+    pub agents: Vec<AgentInfo>,
     /// What `sessions()` returns.
     pub sessions: Vec<Session>,
     pub projects: Vec<Project>,
     pub transcript: Vec<TranscriptItem>,
     pub system: SystemState,
-    /// Claude's calls, as lines: "send <session> <text>", "answer <session> <request> <response>",
+    /// Agent calls, as lines: "send <session> <text>", "answer <session> <request> <response>",
     /// "interrupt <session>", "mode <session> <mode>", "new <project> <prompt>", "awake <mode>",
     /// "diff|check|rollback <session> <turn>"; and the tasks' ("tasks mine", "tasks search
     /// <words>", "task <key>", "run <key> <action> <project>" — [`FakeHost::fail`] isn't theirs).
@@ -51,12 +54,12 @@ pub struct FakeHost {
     pub new_session_id: String,
     /// The new sessions asked for, whole.
     pub started: Vec<NewSession>,
-    /// The next Claude call fails with this.
+    /// The next agent call fails with this.
     pub fail: Option<String>,
-    /// What `limits()` returns (none — it fails).
-    pub limits: Option<UsageLimits>,
-    /// What `region()` returns.
-    pub region: RegionState,
+    /// What `all_limits()` returns (empty -> error unless explicitly non-empty).
+    pub limits: Vec<UsageLimits>,
+    /// What `all_regions()` / `agent_region()` returns.
+    pub regions: Vec<AgentRegion>,
     /// What `turn_diff()` returns.
     pub diff: String,
     /// What `check_rollback()` returns.
@@ -95,6 +98,7 @@ impl Default for FakeHost {
             logs: Vec::new(),
             notices: Vec::new(),
             windows: Vec::new(),
+            agents: vec![agent_info("claude", "Claude", true)],
             sessions: Vec::new(),
             projects: Vec::new(),
             transcript: Vec::new(),
@@ -106,8 +110,8 @@ impl Default for FakeHost {
             new_session_id: "11111111-2222-3333-4444-555555555555".into(),
             started: Vec::new(),
             fail: None,
-            limits: None,
-            region: RegionState::Allowed,
+            limits: Vec::new(),
+            regions: Vec::new(),
             diff: String::new(),
             rollback: RollbackCheck {
                 files: Vec::new(),
@@ -240,10 +244,37 @@ pub fn settle(bot: &mut Bot, host: &mut FakeHost) {
     }
 }
 
+/// Helper constructing an enabled `AgentInfo` for tests.
+pub fn agent_info(id: &str, name: &str, is_default: bool) -> AgentInfo {
+    AgentInfo {
+        id: id.into(),
+        name: name.into(),
+        full_name: name.into(),
+        icon: id.into(),
+        enabled: true,
+        ready: true,
+        is_default,
+        supports_limits: true,
+    }
+}
+
 /// A session as Flux tells of it.
 pub fn session(id: &str, project: &str, state: SessionState) -> Session {
+    session_for("claude", "Claude", id, project, state)
+}
+
+/// A session for a specific agent.
+pub fn session_for(
+    agent: &str,
+    agent_name: &str,
+    id: &str,
+    project: &str,
+    state: SessionState,
+) -> Session {
     Session {
         id: id.into(),
+        agent: agent.into(),
+        agent_name: agent_name.into(),
         project: project.into(),
         title: String::new(),
         state,
@@ -253,6 +284,8 @@ pub fn session(id: &str, project: &str, state: SessionState) -> Session {
         updated: 1_795_000_000,
         request: None,
         unseen: false,
+        context: None,
+        model: None,
     }
 }
 
@@ -376,6 +409,10 @@ impl Host for FakeHost {
         self.windows.push(message.clone());
     }
 
+    fn agents(&mut self) -> Vec<AgentInfo> {
+        self.agents.clone()
+    }
+
     fn watch(&mut self, on: bool) -> Result<(), String> {
         self.claude_call(format!("watch {on}"))
     }
@@ -445,14 +482,28 @@ impl Host for FakeHost {
         Ok(self.system)
     }
 
-    fn limits(&mut self) -> Result<UsageLimits, String> {
+    fn all_limits(&mut self) -> Result<Vec<UsageLimits>, String> {
         self.claude_call("limits".into())?;
-        self.limits.ok_or_else(|| "Claude Code isn't ready".into())
+        if self.limits.is_empty() {
+            Err("No agent is ready".into())
+        } else {
+            Ok(self.limits.clone())
+        }
     }
 
-    fn region(&mut self, check_again: bool) -> Result<RegionState, String> {
-        self.claude_call(format!("region {check_again}"))?;
-        Ok(self.region.clone())
+    fn all_regions(&mut self, check_again: bool) -> Result<Vec<AgentRegion>, String> {
+        self.claude_call(format!("regions {check_again}"))?;
+        Ok(self.regions.clone())
+    }
+
+    fn agent_region(&mut self, agent: &str, check_again: bool) -> Result<RegionState, String> {
+        self.claude_call(format!("region {agent} {check_again}"))?;
+        Ok(self
+            .regions
+            .iter()
+            .find(|r| r.agent == agent)
+            .map(|r| r.state.clone())
+            .unwrap_or(RegionState::Allowed))
     }
 
     fn turn_diff(&mut self, session: &str, turn: u32) -> Result<String, String> {
@@ -506,8 +557,15 @@ impl Host for FakeHost {
     }
 
     fn run_task(&mut self, run: &TaskRun) -> Result<TaskStarted, String> {
-        self.claude
-            .push(format!("run {} {} {}", run.key, run.action, run.project));
+        let agent = run
+            .agent
+            .as_deref()
+            .map(|id| format!(" @{id}"))
+            .unwrap_or_default();
+        self.claude.push(format!(
+            "run {} {} {}{agent}",
+            run.key, run.action, run.project
+        ));
         self.run.clone().unwrap_or_else(|| {
             Ok(TaskStarted {
                 session: self.new_session_id.clone(),
@@ -689,6 +747,8 @@ pub fn bot_with_topic(host: &mut FakeHost, thread: i64, session: &str) -> Bot {
         project: "/work/project".into(),
         title: String::new(),
         head: None,
+        agent: "claude".into(),
+        agent_name: "Claude".into(),
     });
     bot
 }

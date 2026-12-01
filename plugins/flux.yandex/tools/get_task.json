@@ -1,0 +1,32 @@
+{
+  "type": "object",
+  "properties": {
+    "key": {
+      "type": "string",
+      "description": "Task key in Yandex Tracker (for example, \"DE-1569\")."
+    },
+    "include_comments": {
+      "type": "boolean",
+      "description": "Include the task's comments (default true)."
+    },
+    "comments_limit": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 100,
+      "description": "Maximum number of most recent comments to include (default 30)."
+    },
+    "include_links": {
+      "type": "boolean",
+      "description": "Include linked tasks such as parent/subtask/blocks/depends on (default true)."
+    },
+    "include_transitions": {
+      "type": "boolean",
+      "description": "Include available status transitions with their ids and target statuses (default true)."
+    },
+    "include_changelog": {
+      "type": "boolean",
+      "description": "Include recent changelog entries (default false)."
+    }
+  },
+  "required": ["key"]
+}

@@ -19,11 +19,12 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
+use flux_plugin_api::agents::{self, AgentInfo};
 use flux_plugin_api::dialog::Ask;
 use flux_plugin_api::host::ui::{self, View};
 use flux_plugin_api::tools::{self, ConfirmChoice, ToolOutput};
 use flux_plugin_api::view::*;
-use flux_plugin_api::{Event, UiEvent, claude, notify, service, timers, tr, trf};
+use flux_plugin_api::{Event, UiEvent, agent, notify, service, timers, tr, trf};
 
 use crate::chat::{self, TabGo, Tabs};
 use crate::claude::{Answer, Card, ClaudeAsk};
@@ -72,6 +73,8 @@ pub struct Window {
     calls: HashSet<u64>,
     /// The `send_message` cards shown, by call: what Edit puts into the chat's field.
     cards: HashMap<u64, Card>,
+    /// Current default coding agent (API 0.7): label and icon for "Reply with {agent}".
+    default_agent: Option<AgentInfo>,
 }
 
 impl Window {
@@ -91,13 +94,21 @@ impl Window {
             views: HashMap::new(),
             calls: HashSet::new(),
             cards: HashMap::new(),
+            default_agent: None,
         }
     }
 
     pub fn activate(&mut self) {
+        self.refresh_agent();
         // The Settings block has its view before the page opens; the service's state follows.
         self.render();
         let _ = service::send_json(&Request::Hello);
+    }
+
+    fn refresh_agent(&mut self) {
+        let agent = agents::default();
+        self.default_agent = agent.clone();
+        self.tabs.set_default_agent(agent);
     }
 
     /// A command: Add Telegram Account…, Add Chat…, `open-chat` (a notification's Open: the
@@ -196,13 +207,18 @@ impl Window {
                         }
                     }
                 }
-                // Reply with Claude (part 6): the new session, its field taking the keyboard.
+                // Reply with {agent}: the new session, its field taking the keyboard.
                 Some(Note::Session(reply)) => {
-                    let session = claude::session()
+                    let session = agent::session()
                         .title(&reply.title)
                         .attach(&reply.label, &reply.markdown);
                     if let Err(err) = session.start() {
-                        notify::error(&tr("Couldn't open Claude"), Some(&err));
+                        let name = self
+                            .default_agent
+                            .as_ref()
+                            .map(|agent| agent.name.clone())
+                            .unwrap_or_else(|| tr("agent"));
+                        notify::error(&trf("Couldn't open {0}", &[&name]), Some(&err));
                     }
                 }
                 // What a link opens (part 5).
@@ -212,6 +228,7 @@ impl Window {
                 }
                 None => {}
             },
+            Event::AgentsChanged => self.refresh_agent(),
             Event::ServiceStarted => {
                 // A service started again never heard of the calls passed to the old one.
                 for call in std::mem::take(&mut self.calls) {
@@ -375,6 +392,7 @@ impl Window {
                 TabGo::Folder(key) => self.list.folder_menu(&key, true),
                 TabGo::Forward(forward) => self.list.forward(forward),
                 TabGo::Opened(key) => self.list.tab_opened(&key),
+                TabGo::OpenAgentsSettings => agents::open_settings(),
             }
         }
     }

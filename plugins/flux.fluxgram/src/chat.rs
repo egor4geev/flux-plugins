@@ -83,6 +83,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use flux_plugin_api::UiEvent;
+use flux_plugin_api::agents::AgentInfo;
 use flux_plugin_api::conversation::{
     self as conv, Change, Composed, Message, MessageQuote, PanelTab, Part, VideoKind,
 };
@@ -152,6 +153,8 @@ pub enum TabGo {
     Forward(Forward),
     /// A link opened the chat's tab (part 5): the list marks it.
     Opened(ChatKey),
+    /// No coding agent is enabled: open Settings → Agents.
+    OpenAgentsSettings,
 }
 
 /// Messages to forward (part 5): from a chat, in the feed's order, with the bar's quote over the
@@ -311,6 +314,8 @@ pub struct Tabs {
     claude_drafts: HashMap<ChatKey, String>,
     /// The last search request's id.
     requests: u64,
+    /// Current default coding agent (API 0.7): button labels & icons.
+    default_agent: Option<AgentInfo>,
 }
 
 impl Tabs {
@@ -340,6 +345,24 @@ impl Tabs {
             jumps: HashMap::new(),
             claude_drafts: HashMap::new(),
             requests: 0,
+            default_agent: None,
+        }
+    }
+
+    /// Updates the default coding agent and re-renders open chat tabs if its display changed.
+    pub fn set_default_agent(&mut self, agent: Option<AgentInfo>) {
+        let same = match (&self.default_agent, &agent) {
+            (Some(a), Some(b)) => a.id == b.id && a.name == b.name && a.icon == b.icon,
+            (None, None) => true,
+            _ => false,
+        };
+        if same {
+            return;
+        }
+        self.default_agent = agent;
+        let keys: Vec<ChatKey> = self.tabs.keys().cloned().collect();
+        for key in keys {
+            self.render(&key);
         }
     }
 
@@ -1584,10 +1607,13 @@ impl Tabs {
             .is_some_and(|chats| chats.contains(&key.chat))
     }
 
-    /// Reply with Claude (part 6): the chat on for Claude (⋯'s item at once; the service's rows
-    /// bring the list's mark), and the service makes the session's attachment — of a message, or
-    /// of the field's unfinished text — which comes back to open ([`crate::model::Note::Session`]).
+    /// Reply with {agent}: if no agent is enabled, opens Settings → Agents; otherwise turns the
+    /// chat on for agents and asks the service to build the session attachment.
     fn reply_with_claude(&mut self, key: &ChatKey, message: Option<String>, draft: Option<String>) {
+        if self.default_agent.is_none() {
+            self.go.push(TabGo::OpenAgentsSettings);
+            return;
+        }
         self.claude
             .entry(key.account.clone())
             .or_default()
@@ -1967,14 +1993,14 @@ impl Tabs {
             read,
             mute,
         ];
-        // Claude (part 6): a chat of the list, never a hidden one; ✓ while it is on.
+        // Available to agents: a chat of the list, never a hidden one; ✓ while it is on.
         if for_claude(tab.hidden, self.listed.get(&key.account), key.chat) {
             let icon = if self.claude_on(key) {
                 "check"
             } else {
-                "claude"
+                "agents"
             };
-            items.push(picker::item("claude", &tr("Available to Claude")).icon(icon));
+            items.push(picker::item("claude", &tr("Available to agents")).icon(icon));
         }
         // The folders are plaintext: a hidden chat never goes into one.
         if !tab.hidden {
@@ -2133,7 +2159,11 @@ impl Tabs {
             let outside = header.filter(|header| !header.joined);
             let can_send = header.is_some_and(|header| header.can_send) && outside.is_none();
             let saved = header.is_some_and(|header| header.saved);
-            // Reply with Claude (part 6): where ⋯ has Available to Claude.
+            // Reply with {agent} (or "Connect an agent…" when none is enabled).
+            let (reply_label, reply_icon) = match &self.default_agent {
+                Some(agent) => (trf("Reply with {0}", &[&agent.name]), agent.icon.as_str()),
+                None => (tr("Connect an agent…"), "agents"),
+            };
             let claude = for_claude(tab.hidden, self.listed.get(&key.account), key.chat);
             let mut spec = conv::spec()
                 .empty_text(&tr("No messages here yet"))
@@ -2141,7 +2171,7 @@ impl Tabs {
             // Its icon on the hover bar after Reply's; every message offers it but the chat's
             // own lines.
             if claude {
-                spec = spec.message_action(REPLY_CLAUDE, &tr("Reply with Claude"), Some("claude"));
+                spec = spec.message_action(REPLY_CLAUDE, &reply_label, Some(reply_icon));
             }
             spec = spec
                 .message_action(EDIT, &tr("Edit"), Some("pencil"))
@@ -2191,8 +2221,7 @@ impl Tabs {
                     composer = composer.action(BOT_MENU, &tr("Menu"), Some("slash"));
                 }
                 if claude {
-                    composer =
-                        composer.action(REPLY_CLAUDE, &tr("Reply with Claude"), Some("claude"));
+                    composer = composer.action(REPLY_CLAUDE, &reply_label, Some(reply_icon));
                 }
                 spec = spec.composer(composer);
             }

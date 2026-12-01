@@ -6,10 +6,10 @@
 # locked, every session's questions come there too.
 id = "flux.remote"
 name = "Flux Remote"
-version = "0.1.1"
-api = "0.6"
+version = "0.2.0"
+api = "0.7"
 authors = ["Egor Ageev"]
-description = "Claude from your phone: your own Telegram bot runs Flux's Claude sessions — a topic per session, answers as they are written, permissions and questions by buttons."
+description = "Coding agents from your phone: your own Telegram bot runs Flux's agent sessions — a topic per session, answers as they are written, permissions and questions by buttons."
 repository = "https://github.com/egor4geev/flux-plugins"
 icon = "icons/remote.svg"
 wasm = "target/wasm32-wasip2/release/flux_remote.wasm"
@@ -17,13 +17,13 @@ wasm = "target/wasm32-wasip2/release/flux_remote.wasm"
 service = true
 
 [permissions]
-claude-remote = true
-# «From a task» in a new chat: the tracker's tasks and its Claude actions.
+agent-remote = true
+# «From a task» in a new chat: the tracker's tasks and its agent actions.
 tasks = true
 network = ["api.telegram.org"]
 
-# At a session in the Claude console: the bot opens a topic for it with its last answer.
-[[claude-actions]]
+# At a session in the Agents console: the bot opens a topic for it with its last answer.
+[[agent-actions]]
 id = "continue"
 title = "Continue in Telegram"
 

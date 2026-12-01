@@ -3,6 +3,8 @@
 //! each session, where the polling goes on from. A token of another bot starts a new one
 //! ([`Store::for_bot`]).
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -27,9 +29,12 @@ pub struct Store {
     /// The status message in «Общее».
     #[serde(default)]
     pub status_message: Option<i64>,
-    /// The message in «Общее» that says Claude is blocked in this country, while it is.
+    /// Legacy single-agent region message id (migrated into `region_messages["claude"]`).
     #[serde(default)]
     pub region_message: Option<i64>,
+    /// Per-agent region block message in «Общее», keyed by agent id.
+    #[serde(default)]
+    pub region_messages: BTreeMap<String, i64>,
     /// A topic per session.
     #[serde(default)]
     pub topics: Vec<Topic>,
@@ -52,22 +57,36 @@ pub struct Owner {
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Topic {
     pub thread: i64,
-    /// The CLI's session id.
+    /// The session id.
     pub session: String,
     /// The project's folder.
     pub project: String,
     /// The topic's name as the bot set it last.
     pub title: String,
-    /// The topic's first message, «📁 project · mode»: it follows the session's mode.
+    /// The topic's first message, «📁 project · agent · mode»: it follows the session's mode.
     #[serde(default)]
     pub head: Option<i64>,
+    /// Coding agent id owning this session (e.g. `"claude"`, `"gemini"`).
+    #[serde(default)]
+    pub agent: String,
+    /// Coding agent display name (e.g. `"Claude"`, `"Gemini"`).
+    #[serde(default)]
+    pub agent_name: String,
 }
 
 impl Store {
     pub fn load(host: &dyn Host) -> Self {
-        host.load(KEY)
+        let mut store: Store = host
+            .load(KEY)
             .and_then(|value| serde_json::from_value(value).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if let Some(legacy) = store.region_message.take() {
+            store
+                .region_messages
+                .entry("claude".to_string())
+                .or_insert(legacy);
+        }
+        store
     }
 
     pub fn save(&self, host: &mut dyn Host) {

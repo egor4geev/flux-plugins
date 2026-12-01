@@ -399,9 +399,9 @@ impl List {
         ];
         if !hidden {
             items.push(picker::item("folder", &tr("Add to Folder…")).icon("folder-plus"));
-            // Claude (part 6): never a hidden chat; ✓ while it is on.
-            let icon = if row.claude { "check" } else { "claude" };
-            items.push(picker::item(CLAUDE_ITEM, &tr("Available to Claude")).icon(icon));
+            // Available to agents: never a hidden chat; ✓ while it is on.
+            let icon = if row.claude { "check" } else { "agents" };
+            items.push(picker::item(CLAUDE_ITEM, &tr("Available to agents")).icon(icon));
         }
         if row.bot {
             items.push(match row.blocked {
@@ -1690,9 +1690,9 @@ fn tree_row(account: &str, chat: &ChatRow, now: i64, kind: RowKind) -> TreeRow {
     if chat.muted {
         label_icons.push("icons/muted.svg".to_string());
     }
-    // Available to Claude (part 6): Flux draws `claude` in Claude's color.
+    // Available to agents: Flux draws `agents` in the accent color.
     if chat.claude && !hidden {
-        label_icons.push("claude".to_string());
+        label_icons.push("agents".to_string());
     }
     TreeRow {
         key: ChatKey::new(account, chat.chat).tab(),

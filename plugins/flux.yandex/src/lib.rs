@@ -27,12 +27,14 @@ mod pkce;
 mod settings;
 mod text;
 mod time;
+mod tools;
 mod tracker;
 
 use flux_plugin_api::{CommandContext, Event, Plugin, register_plugin, storage, timers};
 
 use auth::Auth;
 use board::Board;
+use tools::{ToolContext, Tools};
 use tracker::Tracker;
 
 /// The storage keys of the calendar, a plugin of its own now: removed once.
@@ -51,6 +53,7 @@ struct Yandex {
     auth: Auth,
     tracker: Tracker,
     board: Board,
+    tools: Tools,
     /// The tick of the poller's lease ([`lead`]) and the cache's files.
     tick: Option<u64>,
 }
@@ -61,6 +64,7 @@ impl Plugin for Yandex {
             auth: Auth::new(),
             tracker: Tracker::new(),
             board: Board::new(),
+            tools: Tools::default(),
             tick: None,
         }
     }
@@ -109,9 +113,29 @@ impl Plugin for Yandex {
                 self.tracker.settings_changed(&self.auth);
                 self.board.settings_changed(&self.auth);
             }
+            Event::AgentsChanged => {
+                self.tracker.agents_changed(&self.auth);
+            }
             Event::Timer(id) if self.tick == Some(id) => {
                 let leading = lead::tick(time::now());
                 self.tracker.tick(leading, &self.auth);
+                self.board.tick(&self.auth);
+            }
+            Event::ToolCalled(call) => {
+                let active_board = self.board.active_board_key();
+                let ctx = ToolContext {
+                    active_board: active_board.as_deref(),
+                    favorite_boards: self.board.favorites(),
+                };
+                self.tools.handle_call(call, &self.auth, &ctx);
+            }
+            Event::ToolConfirmed((call, choice)) => {
+                if let Some(key) = self.tools.handle_confirmed(call, choice, &self.auth) {
+                    self.tracker.mark_changed(&key);
+                }
+            }
+            Event::ToolCancelled(call) => {
+                self.tools.handle_cancelled(call);
             }
             event if self.auth.claims(&event) => self.auth.on_event(event),
             event if self.board.claims(&event) => {
@@ -133,8 +157,9 @@ impl Yandex {
             self.board.auth_changed(&self.auth);
         }
         let changed = self.tracker.take_changed_tasks();
+        let (favorite_name, favorite_icon) = self.tracker.favorite_action_button();
         self.board
-            .tracker_changed(&self.tracker.favorite_action_name(), &changed, &self.auth);
+            .tracker_changed(&favorite_name, &favorite_icon, &changed, &self.auth);
     }
 
     fn carry_out(&mut self, intents: Vec<Intent>) {

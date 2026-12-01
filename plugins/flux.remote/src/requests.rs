@@ -24,7 +24,7 @@ use serde_json::Value;
 use crate::bot::Bot;
 use crate::conversation;
 use crate::handoff;
-use crate::host::Host;
+use crate::host::{Host, trf};
 use crate::keys::{self, Kind};
 use crate::render;
 use crate::telegram::{self, Button, CallbackQuery, Keyboard, Message, TgError};
@@ -459,7 +459,12 @@ fn send_card(bot: &mut Bot, host: &mut dyn Host, key: u64, rich: bool) {
         RequestKind::Plan(plan) if rich => {
             let header = if card.general {
                 let (title, project) = session_names(bot, host, &card.session);
-                format!("**{title}** · {project}\n\n")
+                let agent = bot.session_agent(&card.session);
+                if agent.is_empty() {
+                    format!("**{title}** · {project}\n\n")
+                } else {
+                    format!("[{agent}] **{title}** · {project}\n\n")
+                }
             } else {
                 String::new()
             };
@@ -494,17 +499,27 @@ fn send_card(bot: &mut Bot, host: &mut dyn Host, key: u64, rich: bool) {
     }
 }
 
-/// The session's name on a card in «Общее»: «<b>Fix the parser</b> · project».
+/// The session's name on a card in «Общее»: «[Gemini] <b>Fix the parser</b> · project».
 fn header_html(bot: &Bot, host: &dyn Host, card: &Card) -> String {
     if !card.general {
         return String::new();
     }
     let (title, project) = session_names(bot, host, &card.session);
-    format!(
-        "<b>{}</b> · {}\n",
-        render::escape(&title),
-        render::escape(&project)
-    )
+    let agent = bot.session_agent(&card.session);
+    if agent.is_empty() {
+        format!(
+            "<b>{}</b> · {}\n",
+            render::escape(&title),
+            render::escape(&project)
+        )
+    } else {
+        format!(
+            "[{}] <b>{}</b> · {}\n",
+            render::escape(&agent),
+            render::escape(&title),
+            render::escape(&project)
+        )
+    }
 }
 
 /// The session's title (or «Untitled session») and its project's folder name.
@@ -528,8 +543,10 @@ fn card_html(bot: &Bot, host: &dyn Host, card: &Card) -> String {
         RequestKind::Permission(permission) => html.push_str(&permission_html(permission)),
         RequestKind::Questions(questions) => {
             if let Some(question) = questions.get(card.question) {
+                let agent = bot.session_agent_or(host, &card.session);
                 html.push_str(&question_html(
                     host,
+                    &agent,
                     question,
                     card.question,
                     questions.len(),
@@ -577,9 +594,18 @@ fn permission_html(permission: &PermissionRequest) -> String {
     html
 }
 
-/// «<b>Claude asks</b> · 1/2», the question, a line per option with its description.
-fn question_html(host: &dyn Host, question: &Question, index: usize, count: usize) -> String {
-    let mut html = format!("<b>{}</b>", render::escape(&host.tr("Claude asks")));
+/// «<b>Gemini asks</b> · 1/2», the question, a line per option with its description.
+fn question_html(
+    host: &dyn Host,
+    agent: &str,
+    question: &Question,
+    index: usize,
+    count: usize,
+) -> String {
+    let mut html = format!(
+        "<b>{}</b>",
+        render::escape(&trf(host, "{0} asks", &[&agent]))
+    );
     if count > 1 {
         html.push_str(&format!(" · {}/{count}", index + 1));
     }
@@ -1131,7 +1157,7 @@ mod tests {
         assert_eq!(card["message_thread_id"], GENERAL);
         assert_eq!(
             card["text"],
-            "<b>Migrations</b> · project\n<b>Claude wants to run a command</b>\n<code>cargo test</code>"
+            "[Claude] <b>Migrations</b> · project\n<b>Claude wants to run a command</b>\n<code>cargo test</code>"
         );
         let rows = card["reply_markup"]["inline_keyboard"].as_array().unwrap();
         assert_eq!(rows.last().unwrap()[0]["text"], "Continue here");
