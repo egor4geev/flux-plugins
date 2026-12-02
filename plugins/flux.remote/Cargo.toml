@@ -12,7 +12,7 @@ doctest = false
 
 [dependencies]
 # Flux Plugin API 0.7 SDK, pinned to the 0.7.0 commit in egor4geev/flux.
-flux-plugin-api = { git = "https://github.com/egor4geev/flux", rev = "cf96567d5088bd21a09d92f241284e00445b3a04" }
+flux-plugin-api = { git = "https://github.com/egor4geev/flux", rev = "ef68638c64c4274b3c883eb1c92f1ea27c8b9cce" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # The binding's one-time code.
