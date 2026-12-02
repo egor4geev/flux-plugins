@@ -871,7 +871,7 @@ fn top(profile: &Profile, listed: Listed, claude: Option<bool>) -> Vec<Element> 
     buttons.push(button("profile-mute", &tr(label)).icon(icon).into());
     parts.push(row("profile-actions", buttons));
     if let Some(on) = claude {
-        parts.push(switch("profile-claude", &tr("Available to Claude"), on));
+        parts.push(switch("profile-claude", &tr("Available to agents"), on));
     }
     parts.push(divider("profile-divider"));
     parts

@@ -161,7 +161,9 @@ pub fn git_name(name: &str) -> String {
 /// The unit of a piece of a duration, in minutes.
 fn unit(name: &str) -> Option<u32> {
     Some(match name {
-        "w" | "wk" | "week" | "weeks" | "н" | "нед" | "недели" | "неделя" | "недель" => WEEK,
+        "w" | "wk" | "week" | "weeks" | "н" | "нед" | "недели" | "неделя" | "недель" => {
+            WEEK
+        }
         "d" | "day" | "days" | "д" | "дн" | "день" | "дня" | "дней" => DAY,
         "h" | "hr" | "hrs" | "hour" | "hours" | "ч" | "час" | "часа" | "часов" => 60,
         "m" | "min" | "mins" | "minute" | "minutes" | "м" | "мин" | "минут" | "минуты"
@@ -226,10 +228,7 @@ pub fn parse_duration(text: &str) -> Option<u32> {
         };
         total += value * f64::from(minutes);
         pieces += 1;
-        while chars
-            .peek()
-            .is_some_and(|c| c.is_whitespace() || *c == '.')
-        {
+        while chars.peek().is_some_and(|c| c.is_whitespace() || *c == '.') {
             chars.next();
         }
     }
@@ -340,8 +339,14 @@ mod tests {
             slug("Ошибка входа через SSO", 40),
             "oshibka-vkhoda-cherez-sso"
         );
-        assert_eq!(slug("Объём щёток — ЮЖНЫЙ ёж!", 40), "obem-shchetok-yuzhnyy-ezh");
-        assert_eq!(slug("  Fix: the sign-in (OAuth 2.0)  ", 40), "fix-the-sign-in-oauth-2-0");
+        assert_eq!(
+            slug("Объём щёток — ЮЖНЫЙ ёж!", 40),
+            "obem-shchetok-yuzhnyy-ezh"
+        );
+        assert_eq!(
+            slug("  Fix: the sign-in (OAuth 2.0)  ", 40),
+            "fix-the-sign-in-oauth-2-0"
+        );
         assert_eq!(slug("один два три четыре", 12), "odin-dva-tri");
         assert_eq!(slug("один два три четыре", 11), "odin-dva");
         assert_eq!(slug("Превосходительство", 10), "prevoskhod");
@@ -351,7 +356,12 @@ mod tests {
     #[test]
     fn branch_names() {
         assert_eq!(
-            branch_name("{key}-{summary}", "TRACK-142", "Ошибка входа через SSO", "bug"),
+            branch_name(
+                "{key}-{summary}",
+                "TRACK-142",
+                "Ошибка входа через SSO",
+                "bug"
+            ),
             "TRACK-142-oshibka-vkhoda-cherez-sso"
         );
         assert_eq!(
@@ -359,12 +369,23 @@ mod tests {
             "feature/WEB-7"
         );
         assert_eq!(
-            branch_name("{type}/{key}-{summary}", "WEB-7", "Новая страница", "Задача"),
+            branch_name(
+                "{type}/{key}-{summary}",
+                "WEB-7",
+                "Новая страница",
+                "Задача"
+            ),
             "zadacha/WEB-7-novaya-stranitsa"
         );
         assert_eq!(git_name("a..b//c~d^e:f? g.lock"), "a.b/c-d-e-f-g");
         assert_eq!(git_name("-x-/"), "x");
-        assert_eq!(fill("{key} {summary} {other}", &[("key", "A-1"), ("summary", "S")]), "A-1 S {other}");
+        assert_eq!(
+            fill(
+                "{key} {summary} {other}",
+                &[("key", "A-1"), ("summary", "S")]
+            ),
+            "A-1 S {other}"
+        );
     }
 
     #[test]
@@ -392,7 +413,10 @@ mod tests {
         assert_eq!(iso_duration(120), "PT2H");
         assert_eq!(iso_duration(5), "PT5M");
         assert_eq!(parse_iso_duration("PT1H25M"), Some(85));
-        assert_eq!(parse_iso_duration("P1W2DT3H4M"), Some(40 * 60 + 16 * 60 + 184));
+        assert_eq!(
+            parse_iso_duration("P1W2DT3H4M"),
+            Some(40 * 60 + 16 * 60 + 184)
+        );
         assert_eq!(parse_iso_duration("PT30S"), Some(0));
         assert_eq!(parse_iso_duration("1H"), None);
         assert_eq!(parse_iso_duration("PT5"), None);

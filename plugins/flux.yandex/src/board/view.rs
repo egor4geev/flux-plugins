@@ -79,6 +79,8 @@ pub struct Screen<'a> {
     pub only_mine: bool,
     /// The favorite action's name ("Take to Work"); empty — not known yet.
     pub favorite: &'a str,
+    /// Icon for the favorite action button (the resolved agent's icon or `"agents"`).
+    pub favorite_icon: &'a str,
     /// Who the user is: their own name stays off the cards, their awaited reply is on them.
     pub me: Option<&'a Me>,
     /// Today in the user's time: how near a deadline is.
@@ -135,7 +137,10 @@ pub fn render(screen: &Screen) -> Element {
     if let Some((shown, all)) = screen.truncated {
         children.push(text(
             "truncated",
-            [span(&trf("Showing the first {0} of {1} tasks", &[&shown, &all])).tone(Tone::Warning)],
+            [
+                span(&trf("Showing the first {0} of {1} tasks", &[&shown, &all]))
+                    .tone(Tone::Warning),
+            ],
         ));
     }
     if let Content::Lanes(lanes) = &screen.content
@@ -156,10 +161,7 @@ pub fn render(screen: &Screen) -> Element {
     }
     children.push(match &screen.content {
         Content::Lanes([]) => message("empty", &tr("The board has no columns."), None),
-        Content::Lanes(lanes) => row(
-            "lanes",
-            lanes.iter().map(|lane| lane_element(lane, screen)),
-        ),
+        Content::Lanes(lanes) => row("lanes", lanes.iter().map(|lane| lane_element(lane, screen))),
         Content::SignedOut => message(
             "signed-out",
             &tr("Sign in to Yandex to see your boards."),
@@ -169,7 +171,10 @@ pub fn render(screen: &Screen) -> Element {
             "loading",
             [
                 progress("loading-bar", None),
-                text("loading-text", [span(&tr("Loading the board…")).tone(Tone::Dim)]),
+                text(
+                    "loading-text",
+                    [span(&tr("Loading the board…")).tone(Tone::Dim)],
+                ),
             ],
         ),
         Content::Failed(problem) => message(
@@ -196,7 +201,11 @@ fn toolbar_of(screen: &Screen) -> Element {
         items.push(if screen.favorite_board {
             icon_button(STAR, "star-filled", &tr("Remove the Board from Favorites"))
         } else {
-            icon_button(STAR, "star", &tr("Add the Board to Favorites: First in the Menu"))
+            icon_button(
+                STAR,
+                "star",
+                &tr("Add the Board to Favorites: First in the Menu"),
+            )
         });
     }
     items.push(spacer("toolbar-gap"));
@@ -247,7 +256,11 @@ fn lane_element(lane: &Lane, screen: &Screen) -> Element {
         &format!("lane-title-{}", lane.key),
         [
             span(&lane.name).bold(),
-            span(&format!(" · {}", filters::count_text(lane.tasks.len(), all))).tone(Tone::Dim),
+            span(&format!(
+                " · {}",
+                filters::count_text(lane.tasks.len(), all)
+            ))
+            .tone(Tone::Dim),
         ],
     );
     // An empty column (the filters hide its tasks, or it has none) keeps its width and says so
@@ -290,7 +303,12 @@ fn card(task: &Issue, screen: &Screen) -> RowSpec {
         "" => tr("Take to Work"),
         name => name.to_string(),
     };
-    row.action(TAKE, Some(&favorite), Some("claude"), true)
+    let icon = if screen.favorite_icon.is_empty() {
+        "agents"
+    } else {
+        screen.favorite_icon
+    };
+    row.action(TAKE, Some(&favorite), Some(icon), true)
 }
 
 /// A message in place of the columns, with what to do.
@@ -362,6 +380,7 @@ mod tests {
             favorite_board: false,
             only_mine: false,
             favorite: "Take to Work",
+            favorite_icon: "gemini",
             me: Some(me),
             today: (2026, 10, 15),
             language: "en",
@@ -460,7 +479,10 @@ mod tests {
     #[test]
     fn keeps_the_selection_only_while_the_task_is_shown() {
         let lanes = lanes();
-        assert_eq!(keep_selection(Some("TRACK-3"), &lanes), Some("TRACK-3".into()));
+        assert_eq!(
+            keep_selection(Some("TRACK-3"), &lanes),
+            Some("TRACK-3".into())
+        );
         assert_eq!(keep_selection(Some("TRACK-9"), &lanes), None);
         assert_eq!(keep_selection(None, &lanes), None);
         assert_eq!(keep_selection(Some("TRACK-1"), &[]), None);

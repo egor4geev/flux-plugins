@@ -492,12 +492,12 @@
 "Couldn't stop the poll" = "Не удалось остановить опрос"
 "Couldn't put the reaction" = "Не удалось поставить реакцию"
 
-# Claude in the chats (claude.rs, list.rs, chat.rs, profile_view.rs — part 6, agent R)
-"Available to Claude" = "Доступен Claude"
+# Agents in the chats (claude.rs, list.rs, chat.rs, profile_view.rs)
+"Available to agents" = "Доступен агентам"
 "Chats" = "Чаты"
 "Read Chat" = "Чтение чата"
 "Search Chats" = "Поиск в чатах"
-"Chats for Claude — {0}" = "Чаты для Claude — {0}"
+"Chats for agents — {0}" = "Чаты для агентов — {0}"
 "{0} — {1}" = "{0} — {1}"
 "{0} message" = "{0} сообщение"
 "{0} messages" = "{0} сообщений"
@@ -514,7 +514,7 @@
 "Search «{0}» in «{1}»" = "Поиск «{0}» в «{1}»"
 "nothing found" = "ничего"
 
-# Claude's reply card, Reply with Claude (claude.rs, chat.rs, window.rs — part 6, agent S)
+# Agent reply card, Reply with {agent} (claude.rs, chat.rs, window.rs)
 "Message to a Chat" = "Сообщение в чат"
 "Send" = "Отправить"
 "Reply in «{0}»" = "Ответ в «{0}»"
@@ -527,7 +527,9 @@
 "Message in «{0}» — not sent" = "Сообщение в «{0}» — не отправлено"
 "Don't Send" = "Не отправлять"
 "«Edit» puts the text into the chat's field" = "«Изменить» — текст уйдёт в поле ввода чата"
-"Reply with Claude" = "Ответить с Claude"
+"Reply with {0}" = "Ответить с {0}"
+"Connect an agent…" = "Подключить агента…"
 "Reply: {0}" = "Ответ: {0}"
 "{0} — {1}: «{2}»" = "{0} — {1}: «{2}»"
-"Couldn't open Claude" = "Не удалось открыть Claude"
+"Couldn't open {0}" = "Не удалось открыть {0}"
+"agent" = "агента"

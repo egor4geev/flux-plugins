@@ -125,7 +125,10 @@ pub fn task_change(issue: &Issue, summary: &str, description: &str) -> Option<Va
     }
     let before = issue.description.as_deref().unwrap_or_default();
     if description.trim_end() != before.trim_end() {
-        change.insert("description".into(), Value::String(description.trim_end().to_string()));
+        change.insert(
+            "description".into(),
+            Value::String(description.trim_end().to_string()),
+        );
     }
     (!change.is_empty()).then_some(Value::Object(change))
 }
@@ -180,7 +183,11 @@ pub fn parse_day(text: &str, today: Day) -> Option<Day> {
         [day, month] => (number(day)?, number(month)?, None),
         [day, month, year] => {
             let year = number(year)?;
-            (number(day)?, number(month)?, Some(if year < 100 { 2000 + year } else { year }))
+            (
+                number(day)?,
+                number(month)?,
+                Some(if year < 100 { 2000 + year } else { year }),
+            )
         }
         _ => return None,
     };
@@ -242,7 +249,10 @@ fn people_picker(
     let mut picker = Picker::new(&tr("Find a person"));
     if let Some(me) = me {
         let mine = current == Some(id_text(&me.uid).as_str()) || current == Some(me.login.as_str());
-        picker = picker.item(check(person("me", &me.display, &me.login).detail(&tr("you")), mine));
+        picker = picker.item(check(
+            person("me", &me.display, &me.login).detail(&tr("you")),
+            mine,
+        ));
     }
     picker = picker.item(check(picker::item("none", nobody), current.is_none()));
     let people = tr("People");
@@ -250,9 +260,13 @@ fn people_picker(
         if me.is_some_and(|me| id_text(&me.uid) == id_text(&user.uid)) {
             continue;
         }
-        let on = current == Some(id_text(&user.uid).as_str()) || current == Some(user.login.as_str());
+        let on =
+            current == Some(id_text(&user.uid).as_str()) || current == Some(user.login.as_str());
         let key = format!("user:{}", user.handle());
-        picker = picker.item(check(person(&key, &user.display, &user.login).group(&people), on));
+        picker = picker.item(check(
+            person(&key, &user.display, &user.login).group(&people),
+            on,
+        ));
     }
     picker
 }
@@ -327,9 +341,17 @@ impl Tracker {
 
     fn assignee_picker(&mut self, key: &str, issue: &Issue, auth: &Auth) {
         self.learn_users(auth);
-        let current = issue.assignee.as_ref().map(|assignee| id_text(&assignee.id));
+        let current = issue
+            .assignee
+            .as_ref()
+            .map(|assignee| id_text(&assignee.id));
         let users = self.users.as_deref().unwrap_or_default();
-        let picker = people_picker(self.me.as_ref(), users, current.as_deref(), &tr("No assignee"));
+        let picker = people_picker(
+            self.me.as_ref(),
+            users,
+            current.as_deref(),
+            &tr("No assignee"),
+        );
         self.open_field_picker(key, EditField::Assignee, picker);
     }
 
@@ -457,7 +479,11 @@ impl Tracker {
             let id = id_text(&sprint.id);
             let item = picker::item(&format!("sprint:{id}"), &sprint.name)
                 .detail(&sprint_state(&sprint.status));
-            picker = picker.item(if current.contains(&id) { item.icon("check") } else { item });
+            picker = picker.item(if current.contains(&id) {
+                item.icon("check")
+            } else {
+                item
+            });
         }
         if !current.is_empty() {
             picker = picker.item(picker::item("none", &tr("Out of the Sprint")));
@@ -538,7 +564,11 @@ impl Tracker {
                 let mut picker = Picker::menu();
                 for option in options {
                     let item = picker::item(&format!("option:{option}"), option);
-                    picker = picker.item(if *option == current { item.icon("check") } else { item });
+                    picker = picker.item(if *option == current {
+                        item.icon("check")
+                    } else {
+                        item
+                    });
                 }
                 if !current.is_empty() && !meta.schema.required {
                     picker = picker.item(picker::item("clear", &tr("None")));
@@ -573,7 +603,13 @@ impl Tracker {
     }
 
     /// What was chosen in the picker of one of the other fields.
-    pub(super) fn other_field_picked(&mut self, task: &str, field: &str, choice: &str, auth: &Auth) {
+    pub(super) fn other_field_picked(
+        &mut self,
+        task: &str,
+        field: &str,
+        choice: &str,
+        auth: &Auth,
+    ) {
         let value = match choice {
             "me" => match &self.me {
                 Some(me) if !me.login.is_empty() => Value::String(me.login.clone()),
@@ -637,7 +673,11 @@ impl Tracker {
         let now = time::now();
         let today = super::facts::today(now, time::offset_at(now));
         let text = match kind {
-            EditKind::Multiline => values.get("value").unwrap_or_default().trim_end().to_string(),
+            EditKind::Multiline => values
+                .get("value")
+                .unwrap_or_default()
+                .trim_end()
+                .to_string(),
             _ => values.text("value"),
         };
         match parse_value(&kind, &text, today) {
@@ -653,7 +693,8 @@ impl Tracker {
                     })
                     .unwrap_or_else(|| field.clone());
                 let id = value_form(&name, &kind, &text, Some(&error)).send();
-                self.asked.insert(id, Asked::OtherField { task, field, kind });
+                self.asked
+                    .insert(id, Asked::OtherField { task, field, kind });
             }
         }
     }
@@ -722,7 +763,10 @@ impl Tracker {
                     return;
                 };
                 let chosen = issue.is_some_and(|issue| {
-                    issue.components.iter().any(|known| id_text(&known.id) == id)
+                    issue
+                        .components
+                        .iter()
+                        .any(|known| id_text(&known.id) == id)
                 });
                 component_change(id, !chosen)
             }
@@ -851,9 +895,13 @@ fn date_menu(current: Option<Day>) -> Picker {
     };
     let mut picker = Picker::menu();
     for (choice, day) in deadline_choices(today) {
-        let item = picker::item(&format!("day:{}", date_text(day)), &label(choice))
-            .detail(&day_text(day));
-        picker = picker.item(if current == Some(day) { item.icon("check") } else { item });
+        let item =
+            picker::item(&format!("day:{}", date_text(day)), &label(choice)).detail(&day_text(day));
+        picker = picker.item(if current == Some(day) {
+            item.icon("check")
+        } else {
+            item
+        });
     }
     picker.item(picker::item("pick", &tr("Pick a Date…")))
 }
@@ -950,7 +998,10 @@ fn tags_form(text: &str, error: Option<&str>) -> Form {
     let form = Form::new(&tr("Tags"), &tr("Save"))
         .text("tags", &tr("Tags"), text)
         .placeholder(&tr("backend, frontend"))
-        .note("tags-note", &tr("Separate the tags with commas; empty — no tags"));
+        .note(
+            "tags-note",
+            &tr("Separate the tags with commas; empty — no tags"),
+        );
     match error {
         Some(error) => form.error(error),
         None => form,
@@ -982,7 +1033,10 @@ mod tests {
         assert_eq!(assignee_change(None), json!({"assignee": null}));
         assert_eq!(priority_change("critical"), json!({"priority": "critical"}));
         assert_eq!(type_change("bug"), json!({"type": "bug"}));
-        assert_eq!(deadline_change(Some((2026, 10, 20))), json!({"deadline": "2026-10-20"}));
+        assert_eq!(
+            deadline_change(Some((2026, 10, 20))),
+            json!({"deadline": "2026-10-20"})
+        );
         assert_eq!(deadline_change(None), json!({"deadline": null}));
         assert_eq!(story_points_change(Some(3.0)), json!({"storyPoints": 3.0}));
         assert_eq!(story_points_change(None), json!({"storyPoints": null}));
@@ -990,9 +1044,18 @@ mod tests {
             tags_change(&["a".into(), "b".into()]),
             json!({"tags": ["a", "b"]})
         );
-        assert_eq!(component_change("11", true), json!({"components": {"add": ["11"]}}));
-        assert_eq!(component_change("11", false), json!({"components": {"remove": ["11"]}}));
-        assert_eq!(sprint_change(Some("672")), json!({"sprint": [{"id": "672"}]}));
+        assert_eq!(
+            component_change("11", true),
+            json!({"components": {"add": ["11"]}})
+        );
+        assert_eq!(
+            component_change("11", false),
+            json!({"components": {"remove": ["11"]}})
+        );
+        assert_eq!(
+            sprint_change(Some("672")),
+            json!({"sprint": [{"id": "672"}]})
+        );
         assert_eq!(sprint_change(None), json!({"sprint": []}));
     }
 
@@ -1034,7 +1097,10 @@ mod tests {
         );
         // Thursday: Friday is tomorrow — not twice.
         assert_eq!(weekday(TODAY), 3);
-        let thursday: Vec<&str> = deadline_choices(TODAY).iter().map(|(key, _)| *key).collect();
+        let thursday: Vec<&str> = deadline_choices(TODAY)
+            .iter()
+            .map(|(key, _)| *key)
+            .collect();
         assert_eq!(thursday, vec!["today", "tomorrow", "monday", "two-weeks"]);
         // Sunday: next Monday is tomorrow.
         let sunday = (2026, 10, 18);
@@ -1048,7 +1114,10 @@ mod tests {
             ]
         );
         // Across a year.
-        assert_eq!(deadline_choices((2026, 12, 31))[1], ("tomorrow", (2027, 1, 1)));
+        assert_eq!(
+            deadline_choices((2026, 12, 31))[1],
+            ("tomorrow", (2027, 1, 1))
+        );
     }
 
     #[test]
@@ -1091,9 +1160,15 @@ mod tests {
         assert_eq!(parse_value(&whole, "120", TODAY), Ok(json!(120)));
         assert!(parse_value(&whole, "2.5", TODAY).is_err());
         assert!(parse_value(&number, "lots", TODAY).is_err());
-        assert_eq!(parse_value(&EditKind::Date, "20.10", TODAY), Ok(json!("2026-10-20")));
+        assert_eq!(
+            parse_value(&EditKind::Date, "20.10", TODAY),
+            Ok(json!("2026-10-20"))
+        );
         assert!(parse_value(&EditKind::Date, "31.06", TODAY).is_err());
-        assert_eq!(parse_value(&EditKind::Text, "stage", TODAY), Ok(json!("stage")));
+        assert_eq!(
+            parse_value(&EditKind::Text, "stage", TODAY),
+            Ok(json!("stage"))
+        );
         // Empty empties the field.
         assert_eq!(parse_value(&whole, "  ", TODAY), Ok(Value::Null));
         assert_eq!(
@@ -1133,14 +1208,21 @@ mod tests {
             display: "Егор Агеев".into(),
             ..Myself::default()
         };
-        let users = [person(1, "egor", "Егор Агеев"), person(2, "anna.petrova", "Анна Петрова")];
+        let users = [
+            person(1, "egor", "Егор Агеев"),
+            person(2, "anna.petrova", "Анна Петрова"),
+        ];
         let picker = people_picker(Some(&me), &users, Some("2"), "No assignee");
         let items = &picker.spec().items;
         // You first, then No assignee, then the others — you aren't among them twice.
         let keys: Vec<&str> = items.iter().map(|item| item.key.as_str()).collect();
         assert_eq!(keys, ["me", "none", "user:anna.petrova"]);
         // Flux's search matches the label: the name and the login are both in it.
-        let label: String = items[2].label.iter().map(|span| span.text.as_str()).collect();
+        let label: String = items[2]
+            .label
+            .iter()
+            .map(|span| span.text.as_str())
+            .collect();
         assert_eq!(label, "Анна Петрова  anna.petrova");
         let checked: Vec<bool> = items.iter().map(|item| item.icon.is_some()).collect();
         assert_eq!(checked, [false, false, true]);

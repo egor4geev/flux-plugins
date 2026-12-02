@@ -15,12 +15,12 @@ use flux_plugin_api::dialog::{Form, Values};
 use flux_plugin_api::git::{self, Branch};
 use flux_plugin_api::picker::{self, Picker};
 use flux_plugin_api::tasks::{self, TaskStarted};
-use flux_plugin_api::{claude, contexts, log, notify, status, storage, timers};
+use flux_plugin_api::{agent, agents, contexts, log, notify, status, storage, timers};
 #[cfg(not(test))]
 use flux_plugin_api::{tr, trf};
 use serde::{Deserialize, Serialize};
 
-use super::actions::{self, Action, Mode, PromptData};
+use super::actions::{self, Action, Agents, Mode, PromptData};
 #[cfg(test)]
 use super::facts::{tr, trf};
 use super::model::{Comment, Issue, IssueLink, Transition};
@@ -134,8 +134,13 @@ fn sentences(title: &str, detail: &str) -> String {
 }
 
 /// The note of a run whose branch wasn't checked out: why — Git's sentence names the branch;
-/// else the branch with Git's words — and that Claude works on the current one.
-pub(super) fn branch_note(branch: &str, current: Option<&str>, why: &str) -> String {
+/// else the branch with Git's words — and that the agent works on the current one.
+pub(super) fn branch_note(
+    branch: &str,
+    current: Option<&str>,
+    why: &str,
+    agent_name: &str,
+) -> String {
     let why = why.trim().trim_end_matches('.');
     let what = if why.contains(branch) {
         why.to_string()
@@ -145,8 +150,11 @@ pub(super) fn branch_note(branch: &str, current: Option<&str>, why: &str) -> Str
         trf("Couldn't check out the branch {0}: {1}", &[&branch, &why])
     };
     let instead = match current {
-        Some(current) => trf("Claude works on the current branch, {0}.", &[&current]),
-        None => tr("Claude works on the current branch."),
+        Some(current) => trf(
+            "{0} works on the current branch, {1}.",
+            &[&agent_name, &current],
+        ),
+        None => trf("{0} works on the current branch.", &[&agent_name]),
     };
     format!("{what}. {instead}")
 }
@@ -294,7 +302,10 @@ fn set_commit_template(task: &ActiveTask) {
     let template = settings::text(COMMIT_TEMPLATE).unwrap_or_else(|| "{key} {summary}".into());
     let message = text::fill(
         &template,
-        &[("key", task.key.as_str()), ("summary", task.summary.as_str())],
+        &[
+            ("key", task.key.as_str()),
+            ("summary", task.summary.as_str()),
+        ],
     );
     git::commit_template(message.trim(), Some(&task.key));
 }
@@ -344,7 +355,12 @@ pub(super) fn task_branch(branches: &[Branch], key: &str) -> Option<String> {
     let remote = || {
         branches.iter().find(|branch| {
             branch.remote
-                && names_it(branch.name.split_once('/').map_or(&branch.name[..], |(_, name)| name))
+                && names_it(
+                    branch
+                        .name
+                        .split_once('/')
+                        .map_or(&branch.name[..], |(_, name)| name),
+                )
         })
     };
     local.or_else(remote).map(|branch| branch.name.clone())
@@ -363,8 +379,17 @@ fn local_name(branch: &str, branches: &[Branch]) -> String {
 
 impl Tracker {
     /// Runs an action of the settings on the task: with `start` it takes the task to work first;
-    /// Claude gets the prompt filled from the card.
+    /// the resolved agent gets the prompt filled from the card.
     pub(super) fn run_action(&mut self, key: &str, action: Action, caller: Caller, auth: &Auth) {
+        // A click or another plugin's run: Flux is asked again, an agent may have just been
+        // turned off.
+        self.read_agents();
+        if self.agents.resolve(&action).is_none() {
+            return match caller {
+                Caller::User => agents::open_settings(),
+                Caller::Run { .. } => no_agent(caller),
+            };
+        }
         let (issue, links, comments) = match self.task_data(key, auth) {
             Ok(data) => data,
             Err(err) => return caller.failed(&trf("Couldn't read {0}", &[&key]), &err.message()),
@@ -373,7 +398,15 @@ impl Tracker {
             self.start_work(issue, links, comments, action, caller, auth);
         } else {
             let branch = self.branch_of(&issue);
-            send_prompt(&issue, &links, &comments, &branch, &action, caller);
+            send_prompt(
+                &issue,
+                &links,
+                &comments,
+                &branch,
+                &action,
+                &self.agents,
+                caller,
+            );
         }
     }
 
@@ -497,13 +530,17 @@ impl Tracker {
             set_commit_template(&task);
             self.work.set_active(Some(task));
         }
-        let branch = start.branch.clone().unwrap_or_else(|| new_branch_name(&start.issue));
+        let branch = start
+            .branch
+            .clone()
+            .unwrap_or_else(|| new_branch_name(&start.issue));
         send_prompt(
             &start.issue,
             &start.links,
             &start.comments,
             &branch,
             &start.action,
+            &self.agents,
             start.caller,
         );
         self.mark_changed(&key);
@@ -522,11 +559,15 @@ impl Tracker {
                                 Some(&err),
                             );
                         }
-                        Caller::Run { notes, .. } => notes.push(branch_note(
-                            start.branch.as_deref().unwrap_or_default(),
-                            start.start_branch.as_deref(),
-                            &err,
-                        )),
+                        Caller::Run { notes, .. } => {
+                            let agent_name = action_agent_name(&start.action, &self.agents);
+                            notes.push(branch_note(
+                                start.branch.as_deref().unwrap_or_default(),
+                                start.start_branch.as_deref(),
+                                &err,
+                                &agent_name,
+                            ));
+                        }
                     }
                 }
                 self.finish_start(*start, auth);
@@ -540,8 +581,13 @@ impl Tracker {
         }
     }
 
-    /// Discuss with Claude: a new session with the task attached; the user writes the request.
+    /// Discuss with {agent}: a new session with the task attached; the user writes the request.
+    /// Opens Settings → Agents if no agent is enabled.
     pub(super) fn discuss(&mut self, key: &str, auth: &Auth) {
+        let Some(default_agent) = agents::default() else {
+            agents::open_settings();
+            return;
+        };
         let (issue, links, comments) = match self.task_data(key, auth) {
             Ok(data) => data,
             Err(err) => {
@@ -556,11 +602,18 @@ impl Tracker {
             comments: &comments,
             branch: &branch,
         };
-        let session = claude::session()
-            .title(&format!("{}: {}", issue.key, text::ellipsis(&issue.summary, 60)))
+        let session = agent::session()
+            .title(&format!(
+                "{}: {}",
+                issue.key,
+                text::ellipsis(&issue.summary, 60)
+            ))
             .attach(&issue.key, &actions::task_markdown(&data));
         if let Err(err) = session.start() {
-            notify::warning(&tr("Couldn't open a Claude session"), Some(&err));
+            notify::warning(
+                &trf("Couldn't open a session with {0}", &[&default_agent.name]),
+                Some(&err),
+            );
         }
     }
 
@@ -569,12 +622,30 @@ impl Tracker {
         let Some(task) = self.work.active().cloned() else {
             return;
         };
+        let agents_group = tr("Agents");
         let mut menu = Picker::menu().item(picker::item("show", &tr("Show Task")).icon("info"));
-        for (index, action) in actions::actions().iter().enumerate() {
+        if let Some(agent) = self.agents.first_enabled() {
+            for (index, action) in actions::actions().iter().enumerate() {
+                let resolved = self.agents.resolve(action);
+                let icon = resolved
+                    .map(|agent| agent.icon.as_str())
+                    .unwrap_or("agents");
+                menu = menu.item(
+                    picker::item(&format!("action:{index}"), &action.button_title(resolved))
+                        .icon(icon)
+                        .group(&agents_group),
+                );
+            }
             menu = menu.item(
-                picker::item(&format!("action:{index}"), &action.title())
-                    .icon(if action.mode == Mode::Plan { "plan" } else { "claude" })
-                    .group(&tr("Claude")),
+                picker::item("discuss", &trf("Discuss with {0}", &[&agent.name]))
+                    .icon(&agent.icon)
+                    .group(&agents_group),
+            );
+        } else {
+            menu = menu.item(
+                picker::item("connect-agent", &tr("Connect an agent…"))
+                    .icon("agents")
+                    .group(&agents_group),
             );
         }
         let timer = if task.running {
@@ -584,16 +655,27 @@ impl Tracker {
         };
         let work = tr("Work");
         menu = menu
-            .item(picker::item("discuss", &tr("Discuss with Claude")).icon("claude").group(&tr("Claude")))
-            .item(picker::item("log", &tr("Log Time…")).icon("clock").group(&work))
+            .item(
+                picker::item("log", &tr("Log Time…"))
+                    .icon("clock")
+                    .group(&work),
+            )
             .item(picker::item("timer", &timer).group(&work))
             .item(picker::item("close", &tr("Close Task…")).group(&work))
-            .item(picker::item("browser", &tr("Open in Browser")).icon("globe").group(&work));
+            .item(
+                picker::item("browser", &tr("Open in Browser"))
+                    .icon("globe")
+                    .group(&work),
+            );
         let id = menu.at_status_item(STATUS_ITEM).open();
         self.pickers.insert(id, PickerPurpose::TaskMenu);
     }
 
     pub(super) fn task_menu_chosen(&mut self, choice: &str, auth: &Auth) {
+        if choice == "connect-agent" {
+            agents::open_settings();
+            return;
+        }
         let Some(key) = self.work.active_key() else {
             return;
         };
@@ -611,7 +693,8 @@ impl Tracker {
                 let index = action
                     .strip_prefix("action:")
                     .and_then(|index| index.parse::<usize>().ok());
-                if let Some(action) = index.and_then(|index| actions::actions().into_iter().nth(index))
+                if let Some(action) =
+                    index.and_then(|index| actions::actions().into_iter().nth(index))
                 {
                     self.run_action(&key, action, Caller::User, auth);
                 }
@@ -641,8 +724,8 @@ impl Tracker {
     ) -> Form {
         let language = flux_plugin_api::host::i18n::language();
         let minutes = (task.seconds / 60).max(1) as u32;
-        let mut form = Form::new(&trf("Close {0}", &[&task.key]), &tr("Close"))
-            .message(&task.summary);
+        let mut form =
+            Form::new(&trf("Close {0}", &[&task.key]), &tr("Close")).message(&task.summary);
         if let Some(error) = error {
             form = form.error(error);
         }
@@ -652,9 +735,7 @@ impl Tracker {
                 .map(str::to_string)
                 .unwrap_or(default)
         };
-        let on = |key: &str, default: bool| {
-            values.map_or(default, |values| values.on(key))
-        };
+        let on = |key: &str, default: bool| values.map_or(default, |values| values.on(key));
         if settings::on(OFFER_WORKLOG) {
             form = form
                 .toggle("log", &tr("Log the time"), on("log", true))
@@ -758,7 +839,9 @@ impl Tracker {
 
     fn log_time_answered(&mut self, key: &str, values: Values, auth: &Auth) {
         let ask_again = |tracker: &mut Tracker, error: &str| {
-            let id = tracker.log_time_form(key, Some(&values), Some(error)).send();
+            let id = tracker
+                .log_time_form(key, Some(&values), Some(error))
+                .send();
             tracker.asked.insert(id, Asked::LogTime(key.to_string()));
         };
         let Some(minutes) = text::parse_duration(&values.text("spent")).filter(|m| *m > 0) else {
@@ -807,7 +890,10 @@ impl Tracker {
         if !transition.is_empty()
             && let Err(err) = api::execute(auth, key, &transition)
         {
-            notify::warning(&trf("Couldn't change the status of {0}", &[&key]), Some(&err.message()));
+            notify::warning(
+                &trf("Couldn't change the status of {0}", &[&key]),
+                Some(&err.message()),
+            );
         }
         if values.on("back")
             && let (Some(root), Some(branch)) = (&task.root, &task.start_branch)
@@ -855,15 +941,29 @@ fn new_branch_name(issue: &Issue) -> String {
     text::branch_name(&template, &issue.key, &issue.summary, &kind)
 }
 
-/// Claude gets the action's prompt filled from the card, at once, in the action's mode.
+/// The name of the agent the action runs on, for "{0} works on the current branch" (the
+/// nominative: "Agent" when none is enabled).
+fn action_agent_name(action: &Action, agents: &Agents) -> String {
+    agents
+        .resolve(action)
+        .map(|agent| agent.name.clone())
+        .unwrap_or_else(|| tr("Agent"))
+}
+
+/// The resolved agent gets the action's prompt filled from the card, at once, in the action's mode.
 fn send_prompt(
     issue: &Issue,
     links: &[IssueLink],
     comments: &[Comment],
     branch: &str,
     action: &Action,
+    agents: &Agents,
     caller: Caller,
 ) {
+    // The agent the button named: the pinned one while it's enabled, else the default.
+    let Some(agent) = agents.resolve(action) else {
+        return no_agent(caller);
+    };
     let data = PromptData {
         issue,
         links,
@@ -874,20 +974,36 @@ fn send_prompt(
     if prompt.is_empty() {
         return caller.failed(
             &trf("The action \"{0}\" has no prompt", &[&action.title()]),
-            &tr("Write it in the plugin's settings: Claude actions"),
+            &tr("Write it in the plugin's settings: Agent actions"),
         );
     }
-    let mut session = claude::session()
-        .title(&format!("{}: {}", issue.key, text::ellipsis(&issue.summary, 60)))
+    let mut session = agent::session()
+        .title(&format!(
+            "{}: {}",
+            issue.key,
+            text::ellipsis(&issue.summary, 60)
+        ))
         .prompt(&prompt)
-        .send();
+        .send()
+        .agent(&agent.id);
     if action.mode == Mode::Plan {
         session = session.plan_mode();
     }
     match session.start() {
         Ok(id) => caller.opened(id),
-        Err(err) => caller.failed(&tr("Couldn't open a Claude session"), &err),
+        Err(err) => caller.failed(
+            &trf("Couldn't open a session with {0}", &[&agent.name]),
+            &err,
+        ),
     }
+}
+
+/// No enabled agent to run the action on.
+fn no_agent(caller: Caller) {
+    caller.failed(
+        &tr("Couldn't open an agent session"),
+        &tr("No agent is enabled: Settings → Agents"),
+    );
 }
 
 /// Logs `minutes` on the task, as if the work started that long ago.
@@ -981,7 +1097,10 @@ mod tests {
             task_branch(&remote_only, "TRACK-142").as_deref(),
             Some("origin/TRACK-142-sso")
         );
-        assert_eq!(local_name("origin/TRACK-142-sso", &remote_only), "TRACK-142-sso");
+        assert_eq!(
+            local_name("origin/TRACK-142-sso", &remote_only),
+            "TRACK-142-sso"
+        );
         assert_eq!(local_name("main", &remote_only), "main");
         assert!(task_branch(&[branch("TRACK-1420", false)], "TRACK-142").is_none());
         assert_eq!(

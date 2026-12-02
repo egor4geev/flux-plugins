@@ -207,8 +207,14 @@ mod tests {
     fn tracker_timestamps() {
         // 2026-10-14 07:00:00 UTC.
         let at = days_from_civil(2026, 10, 14) * 86_400 + 7 * 3600;
-        assert_eq!(iso_with_offset(at, 3 * 3600), "2026-10-14T10:00:00.000+0300");
-        assert_eq!(iso_with_offset(at, -(5 * 3600 + 1800)), "2026-10-14T01:30:00.000-0530");
+        assert_eq!(
+            iso_with_offset(at, 3 * 3600),
+            "2026-10-14T10:00:00.000+0300"
+        );
+        assert_eq!(
+            iso_with_offset(at, -(5 * 3600 + 1800)),
+            "2026-10-14T01:30:00.000-0530"
+        );
         assert_eq!(parse_iso("2026-10-14T10:00:00.000+0300"), Some(at));
         assert_eq!(parse_iso("2026-10-14T07:00:00.000+0000"), Some(at));
         assert_eq!(parse_iso("2026-10-14T07:00:00Z"), Some(at));

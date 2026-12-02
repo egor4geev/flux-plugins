@@ -101,19 +101,20 @@ fn service_event(bot: &mut Bot, host: &mut SdkHost, event: Event) {
             }
             return;
         }
-        Event::ClaudeSession(session) => ClaudeEvent::Session(session),
-        Event::ClaudeSessionGone(session) => ClaudeEvent::Gone(session),
-        Event::ClaudeText(update) => ClaudeEvent::Text(update),
-        Event::ClaudeSteps((session, steps)) => ClaudeEvent::Steps(session, steps),
-        Event::ClaudeRequest((session, request)) => ClaudeEvent::Request(session, request),
-        Event::ClaudeResolved((session, request)) => ClaudeEvent::Resolved(session, request),
-        Event::ClaudeTurnEnded((session, summary)) => ClaudeEvent::TurnEnded(session, summary),
-        Event::ClaudeFailed((session, error)) => ClaudeEvent::Failed(session, error),
-        Event::ClaudeLimits(limits) => ClaudeEvent::Limits(limits),
-        Event::ClaudeRegion(region) => ClaudeEvent::Region(region),
+        Event::AgentSession(session) => ClaudeEvent::Session(session),
+        Event::AgentSessionGone(session) => ClaudeEvent::Gone(session),
+        Event::AgentText(update) => ClaudeEvent::Text(update),
+        Event::AgentSteps((session, steps)) => ClaudeEvent::Steps(session, steps),
+        Event::AgentRequest((session, request)) => ClaudeEvent::Request(session, request),
+        Event::AgentResolved((session, request)) => ClaudeEvent::Resolved(session, request),
+        Event::AgentTurnEnded((session, summary)) => ClaudeEvent::TurnEnded(session, summary),
+        Event::AgentFailed((session, error)) => ClaudeEvent::Failed(session, error),
+        Event::AgentLimits(limits) => ClaudeEvent::Limits(limits),
+        Event::AgentRegion(region) => ClaudeEvent::Region(region),
         Event::SystemChanged(change) => ClaudeEvent::System(change),
         // (the session, the action's id), as the WIT has it.
-        Event::ClaudeAction((session, action)) => ClaudeEvent::Action(action, session),
+        Event::AgentAction((session, action)) => ClaudeEvent::Action(action, session),
+        Event::AgentsChanged => ClaudeEvent::AgentsChanged,
         _ => return,
     };
     bot.on_claude(host, claude);

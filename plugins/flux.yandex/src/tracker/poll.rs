@@ -34,7 +34,7 @@ const ORDER: &str = "\"Sort by\": Updated DESC";
 /// The cache's files: the baseline, the plugin's own changes, the news for the other windows.
 pub(super) const BASELINE: &str = "poll";
 const QUIET: &str = "quiet";
-pub(super) const NEWS: &str = "news";
+pub(crate) const NEWS: &str = "news";
 /// A baseline older than this (seconds) isn't compared with: the first poll only learns.
 const BASELINE_AGE: i64 = 24 * 3600;
 /// The whole lists are read again this often (seconds).
@@ -67,7 +67,7 @@ pub(super) struct Baseline {
 
 /// The other windows hear that my tasks changed at `at` (unix seconds).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub(super) struct News {
+pub(crate) struct News {
     pub at: i64,
 }
 

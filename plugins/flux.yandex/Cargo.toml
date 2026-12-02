@@ -1,6 +1,6 @@
 [package]
 name = "flux-yandex"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -11,9 +11,8 @@ crate-type = ["cdylib"]
 doctest = false
 
 [dependencies]
-# Until the release: the SDK of the bot's Flux branch (API 0.6 — the task source, `wt/bot/flux`
-# beside this checkout); the release pins it by `rev`, as the other plugins.
-flux-plugin-api = { git = "https://github.com/egor4geev/flux", rev = "5da5bdba4b396cd0a8a9c26e269758eba860e110" }
+# Flux Plugin API 0.7 SDK, pinned to the 0.7.0 commit in egor4geev/flux.
+flux-plugin-api = { git = "https://github.com/egor4geev/flux", rev = "ef68638c64c4274b3c883eb1c92f1ea27c8b9cce" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # The sign-in's PKCE: a random verifier, its SHA-256 challenge in base64url.

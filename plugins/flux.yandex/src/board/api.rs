@@ -44,12 +44,11 @@ pub fn columns(auth: &Auth, board: &str) -> Result<Vec<Column>, ClientError> {
 }
 
 /// A board's sprints. A kanban board has none: Tracker answers 400 («У доски этого типа не может
-/// быть спринтов») or 404 — no sprints, as any answer that isn't about the user's access.
+/// быть спринтов») or 404 — no sprints. Anything else (the network, a 5xx, a 429) is an error: the
+/// board keeps the sprint it shows rather than lose its filter.
 pub fn sprints(auth: &Auth, board: &str) -> Result<Vec<Sprint>, ClientError> {
     match client::get_as(auth, &format!("boards/{board}/sprints")) {
-        Err(ClientError::NotFound | ClientError::BadRequest(_) | ClientError::Other(_)) => {
-            Ok(Vec::new())
-        }
+        Err(ClientError::NotFound | ClientError::BadRequest(_)) => Ok(Vec::new()),
         result => result,
     }
 }
@@ -94,7 +93,7 @@ pub fn tasks(
 
 /// The search of a board's tasks: the board's own filter (a board of a queue, of tags) or query,
 /// else the tasks added to the board — `{"filter": {"boards": <id>}}`; with the sprint of a scrum
-/// board (`"sprint": <id>`), in the board's order.
+/// board (`"sprint": <id>` or `Sprint: <id>`), in the board's order.
 fn search_body(board: &BoardInfo, sprint: Option<&Sprint>) -> Value {
     if let Some(query) = board
         .query
@@ -102,6 +101,10 @@ fn search_body(board: &BoardInfo, sprint: Option<&Sprint>) -> Value {
         .map(str::trim)
         .filter(|query| !query.is_empty())
     {
+        let query = match sprint {
+            Some(sprint) => with_sprint_clause(query, sprint),
+            None => query.to_string(),
+        };
         // The query has its own order ("Sort by").
         return json!({ "query": query });
     }
@@ -117,6 +120,67 @@ fn search_body(board: &BoardInfo, sprint: Option<&Sprint>) -> Value {
         filter.insert("sprint".into(), sprint.id.clone());
     }
     json!({ "filter": filter, "order": board.order() })
+}
+
+/// Adds `Sprint: <id>` to a Tracker query unless it already constrains `Sprint:`, preserving any
+/// trailing `"Sort by": ...` clause (which Tracker requires at the end of the query).
+fn with_sprint_clause(query: &str, sprint: &Sprint) -> String {
+    if clause_at(query, "sprint").is_some() {
+        return query.to_string();
+    }
+    let key = sprint.key();
+    let value = if !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        key
+    } else if !sprint.name.is_empty() {
+        format!("\"{}\"", sprint.name.replace('"', "\\\""))
+    } else {
+        return query.to_string();
+    };
+    let (head, tail) = match clause_at(query, "sort by") {
+        Some(pos) => (query[..pos].trim_end(), Some(query[pos..].trim_start())),
+        None => (query.trim(), None),
+    };
+    let filtered = if head.is_empty() {
+        format!("Sprint: {value}")
+    } else {
+        format!("({head}) AND Sprint: {value}")
+    };
+    match tail {
+        Some(sort) => format!("{filtered} {sort}"),
+        None => filtered,
+    }
+}
+
+/// Where the clause of `field` (lowercase) starts in a query: `Field: …` or `"Field": …`, in any
+/// case, with spaces before the colon — the byte offset of its name, the quote included.
+fn clause_at(query: &str, field: &str) -> Option<usize> {
+    // ASCII lowercase keeps the offsets.
+    let lower = query.to_ascii_lowercase();
+    let mut from = 0;
+    while let Some(found) = lower[from..].find(field) {
+        let start = from + found;
+        let end = start + field.len();
+        from = end;
+        let quoted = lower[..start].ends_with('"');
+        let name = if quoted { start - 1 } else { start };
+        let rest = &lower[end..];
+        let rest = if quoted {
+            match rest.strip_prefix('"') {
+                Some(rest) => rest,
+                None => continue,
+            }
+        } else {
+            rest
+        };
+        let separate = lower[..name]
+            .chars()
+            .next_back()
+            .is_none_or(|before| before.is_whitespace() || before == '(');
+        if separate && rest.trim_start().starts_with(':') {
+            return Some(name);
+        }
+    }
+    None
 }
 
 /// A number in a response's header.
@@ -194,6 +258,63 @@ mod tests {
             search_body(&board, None),
             json!({"query": "Queue: DE Tags: frontend"})
         );
+        let sprint = Sprint {
+            id: Value::from(8),
+            name: "Sprint 8".into(),
+            ..Sprint::default()
+        };
+        assert_eq!(
+            search_body(&board, Some(&sprint)),
+            json!({"query": "(Queue: DE Tags: frontend) AND Sprint: 8"})
+        );
+        let sorted = BoardInfo {
+            id: Value::from(5),
+            query: Some("Queue: DE \"Sort by\": Updated DESC".into()),
+            ..BoardInfo::default()
+        };
+        assert_eq!(
+            search_body(&sorted, Some(&sprint)),
+            json!({"query": "(Queue: DE) AND Sprint: 8 \"Sort by\": Updated DESC"})
+        );
+        // "Sort By" in any case, spaces before the colon, with quotes or without.
+        for query in [
+            "Queue: DE \"Sort By\" : Updated DESC",
+            "Queue: DE \"sort by\":Updated DESC",
+        ] {
+            let sorted = BoardInfo {
+                id: Value::from(5),
+                query: Some(query.into()),
+                ..BoardInfo::default()
+            };
+            let sort = &query[query.find('"').unwrap()..];
+            assert_eq!(
+                search_body(&sorted, Some(&sprint)),
+                json!({ "query": format!("(Queue: DE) AND Sprint: 8 {sort}") })
+            );
+        }
+        let explicit = BoardInfo {
+            id: Value::from(5),
+            query: Some("Queue: DE AND Sprint: current()".into()),
+            ..BoardInfo::default()
+        };
+        assert_eq!(
+            search_body(&explicit, Some(&sprint)),
+            json!({"query": "Queue: DE AND Sprint: current()"})
+        );
+    }
+
+    #[test]
+    fn finds_a_clause_by_its_field() {
+        assert_eq!(clause_at("Queue: DE Sprint : 5", "sprint"), Some(10));
+        assert_eq!(clause_at("(\"SPRINT\": 5)", "sprint"), Some(1));
+        assert_eq!(clause_at("Sort by: Updated", "sort by"), Some(0));
+        // Cyrillic before the clause: the offset is in bytes of the query itself.
+        let query = "Очередь: DE \"Sort By\" : Updated";
+        let at = clause_at(query, "sort by").unwrap();
+        assert_eq!(&query[at..], "\"Sort By\" : Updated");
+        // Other fields that only start or end so.
+        assert_eq!(clause_at("\"Sprint Goal\": x Sprints: y", "sprint"), None);
+        assert_eq!(clause_at("MySprint: x Summary: sprint", "sprint"), None);
     }
 
     #[test]

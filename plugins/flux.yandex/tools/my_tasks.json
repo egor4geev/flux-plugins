@@ -1,0 +1,19 @@
+{
+  "type": "object",
+  "properties": {
+    "queue": {
+      "type": "string",
+      "description": "Optional queue key to restrict the list to one queue (for example, \"DE\" or \"BACK\")."
+    },
+    "limit": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 100,
+      "description": "Maximum number of tasks to return (default 50, max 100)."
+    },
+    "include_closed": {
+      "type": "boolean",
+      "description": "When true, includes tasks with a resolution as well (default false, uses the user's configured My Tasks query)."
+    }
+  }
+}

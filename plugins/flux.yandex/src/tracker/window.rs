@@ -508,35 +508,48 @@ impl Tracker {
         column("root", children)
     }
 
-    /// A button per action of the settings; with the task in work — Log Time and Close too.
+    /// A button per action of the settings (or "Connect an agent…" if no agent is enabled);
+    /// with the task in work — Log Time and Close too.
     fn action_buttons(&self, issue: &Issue) -> flux_plugin_api::view::Element {
-        let all = actions::actions();
-        let favorite = actions::favorite(&all).map(|action| action.name.clone());
-        let mut buttons: Vec<flux_plugin_api::view::Element> = all
-            .iter()
-            .enumerate()
-            .map(|(index, action)| {
-                let mut button_ = button(&format!("action-{index}"), &action.title())
-                    .icon(if action.mode == actions::Mode::Plan {
-                        "plan"
-                    } else {
-                        "claude"
-                    })
-                    .tooltip(&action_tooltip(action));
+        let mut buttons: Vec<flux_plugin_api::view::Element> = Vec::new();
+        if let Some(discuss_agent) = self.agents.first_enabled() {
+            let all = actions::actions();
+            let favorite = actions::favorite(&all).map(|action| action.name.clone());
+            for (index, action) in all.iter().enumerate() {
+                let resolved = self.agents.resolve(action);
+                // Dative: "Sends {0} the prompt" — «Отправляет промпт агенту».
+                let agent_name = resolved
+                    .map(|agent| agent.name.clone())
+                    .unwrap_or_else(|| tr("the agent"));
+                let icon = resolved
+                    .map(|agent| agent.icon.as_str())
+                    .unwrap_or("agents");
+                let mut button_ =
+                    button(&format!("action-{index}"), &action.button_title(resolved))
+                        .icon(icon)
+                        .tooltip(&action_tooltip(action, &agent_name));
                 if favorite.as_deref() == Some(action.name.as_str()) {
                     button_ = button_.primary();
                 }
-                button_.into()
-            })
-            .collect();
-        buttons.push(
-            button("discuss", &tr("Discuss"))
-                .icon("claude")
-                .tooltip(&tr(
-                    "Discuss with Claude: the task goes along, you write the question",
-                ))
-                .into(),
-        );
+                buttons.push(button_.into());
+            }
+            buttons.push(
+                button("discuss", &trf("Discuss with {0}", &[&discuss_agent.name]))
+                    .icon(&discuss_agent.icon)
+                    .tooltip(&trf(
+                        "Discuss with {0}: the task goes along, you write the question",
+                        &[&discuss_agent.name],
+                    ))
+                    .into(),
+            );
+        } else {
+            buttons.push(
+                button("connect-agent", &tr("Connect an agent…"))
+                    .icon("agents")
+                    .primary()
+                    .into(),
+            );
+        }
         if self.work.active_key().as_deref() == Some(issue.key.as_str()) {
             buttons.push(button("log-time", &tr("Log Time…")).icon("clock").into());
             buttons.push(button("close-task", &tr("Close Task…")).into());
@@ -782,6 +795,9 @@ impl Tracker {
                 if let Some(key) = self.card_key() {
                     open_in_browser(&key);
                 }
+            }
+            ("connect-agent", UiEvent::Clicked) => {
+                flux_plugin_api::agents::open_settings();
             }
             ("discuss", UiEvent::Clicked) => {
                 if let Some(key) = self.card_key() {
@@ -1179,12 +1195,15 @@ fn deadline_text(deadline: &str) -> String {
 }
 
 /// An action's hint: its mode and whether it takes the task to work.
-fn action_tooltip(action: &actions::Action) -> String {
+fn action_tooltip(action: &actions::Action, agent_name: &str) -> String {
     let mut parts = Vec::new();
     if action.start {
-        parts.push(tr("Takes the task to work, then sends Claude the prompt"));
+        parts.push(trf(
+            "Takes the task to work, then sends {0} the prompt",
+            &[&agent_name],
+        ));
     } else {
-        parts.push(tr("Sends Claude the prompt"));
+        parts.push(trf("Sends {0} the prompt", &[&agent_name]));
     }
     if action.mode == actions::Mode::Plan {
         parts.push(tr("in plan mode"));

@@ -113,10 +113,10 @@ const ROUNDS: u32 = 24;
 /// An excerpt's line is cut at this many characters.
 const EXCERPT_CHARS: usize = 120;
 
-/// What Claude is told when a chat isn't available (unknown, off, hidden, signed out alike).
+/// What an agent is told when a chat isn't available (unknown, off, hidden, signed out alike).
 pub fn not_available(item: &str) -> String {
     format!(
-        "This chat isn't available to Claude: the user turns it on with «{item}» in the chat's ⋯ \
+        "This chat isn't available to agents: the user turns it on with «{item}» in the chat's ⋯ \
          menu in FluxGram."
     )
 }
@@ -1197,8 +1197,8 @@ pub fn read_text(
     (text, page)
 }
 
-/// The name of the access's item in the interface's language: what Claude tells the user.
-pub const ITEM: &str = "Available to Claude";
+/// The name of the access's item in the interface's language: what the agent tells the user.
+pub const ITEM: &str = "Available to agents";
 
 impl Tools {
     /// A call: the access at this moment, then the store's answer (`chats`) or TDLib's requests.
@@ -1676,7 +1676,7 @@ pub fn search_answer(
             ),
             key.tab()
         ),
-        None => format!("Search \"{query}\" in every chat available to Claude: "),
+        None => format!("Search \"{query}\" in every chat available to agents: "),
     };
     if count == 0 {
         text.push_str("nothing found.");
@@ -1753,15 +1753,15 @@ pub fn chats_answer(
     if keys.is_empty() {
         return Answer {
             text: format!(
-                "No chats are available to Claude yet: the user turns a chat on with «{item}» in \
+                "No chats are available to agents yet: the user turns a chat on with «{item}» in \
                  its ⋯ menu in FluxGram."
             ),
-            summary: Some(words.trf("Chats for Claude — {0}", &["0"])),
+            summary: Some(words.trf("Chats for agents — {0}", &["0"])),
             ..Answer::default()
         };
     }
     let mut text = format!(
-        "Chats available to Claude ({}); read one with read_chat, its key as `chat`:\n",
+        "Chats available to agents ({}); read one with read_chat, its key as `chat`:\n",
         keys.len()
     );
     let mut titles = Vec::new();
@@ -1790,7 +1790,7 @@ pub fn chats_answer(
     Answer {
         text: text.trim_end().to_string(),
         error: false,
-        summary: Some(words.trf("Chats for Claude — {0}", &[&titles.len().to_string()])),
+        summary: Some(words.trf("Chats for agents — {0}", &[&titles.len().to_string()])),
         detail: None,
         excerpt: Some(excerpt(&titles)),
     }
@@ -2552,7 +2552,7 @@ mod tests {
         assert!(
             answer
                 .text
-                .starts_with("Nothing was sent. This chat isn't available to Claude")
+                .starts_with("Nothing was sent. This chat isn't available to agents")
         );
         assert!(tools.calls.is_empty());
         // Hidden meanwhile (out of the list): the same.

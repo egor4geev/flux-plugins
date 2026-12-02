@@ -24,13 +24,13 @@
 //! tasks (only the fields a card and the filters use). The tab shows the cached board at once and
 //! refreshes it over the columns; a board another window read a moment ago isn't read again.
 
-mod api;
+pub(crate) mod api;
 mod filter;
-mod model;
+pub(crate) mod model;
 mod view;
 
-use std::collections::HashMap;
-use std::time::Duration;
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, SystemTime};
 
 use flux_plugin_api::host::{i18n, system, ui};
 use flux_plugin_api::picker::{self, Picker};
@@ -43,6 +43,7 @@ use crate::cache::{self, Cache, MAX_FILES};
 use crate::client::{self, ClientError};
 use crate::time;
 use crate::tracker::model::Issue;
+use crate::tracker::poll::{NEWS, News};
 
 use filter::{BoardFilter, Facet, SavedFilter};
 use model::{BoardInfo, Column, Lane, Me, Sprint};
@@ -62,10 +63,20 @@ const FILTERS: &str = "board.filters";
 const SAVED_FILTERS: &str = "board.saved-filters";
 /// Storage: the active task, as the Tracker keeps it (its key, or an object with `key`).
 const ACTIVE_TASK: &str = "active-task";
-/// While the tab shows, the board refreshes this often.
-const REFRESH_EVERY: Duration = Duration::from_secs(120);
-/// A board read this recently (seconds; by another window) isn't read again.
-const FRESH: i64 = 90;
+/// While the tab shows, the board refreshes this often — once for all the windows: a window reads
+/// the tasks another one has just read from the cache.
+const REFRESH_EVERY: Duration = Duration::from_secs(60);
+/// The tab shown again within this many seconds of a read (any window's) reads nothing.
+const FRESH: i64 = 30;
+/// Re-read board definitions, columns and sprints at least this often (seconds) so sprint
+/// rollovers, column edits and board filter changes appear without restarting Flux. The cache
+/// keeps when, so the windows share it too.
+const META_REFRESH_AGE: i64 = 5 * 60;
+/// The poller's news reaches every window: the polling one reads the board at once, the others
+/// wait this many seconds and most often find its read in the cache.
+const NEWS_GRACE: i64 = 10;
+/// A failed refresh isn't tried again by itself before this many seconds.
+const RETRY: i64 = 60;
 /// The cache's files: the boards, who the user is (shared with the Tracker), a board read.
 const CACHED_BOARDS: &str = "boards";
 const CACHED_MYSELF: &str = "myself";
@@ -78,6 +89,10 @@ struct CachedBoard {
     sprint: Option<Sprint>,
     tasks: Vec<Issue>,
     total: usize,
+    /// When the board, its columns and sprint were read from Tracker (0 — unknown, a cache of an
+    /// older version).
+    #[serde(default)]
+    meta_at: i64,
 }
 
 /// The file of a board: `board-<its key>`.
@@ -124,8 +139,9 @@ pub struct Board {
     favorites: Vec<String>,
     only_mine: bool,
     selected: Option<String>,
-    /// The favorite action's name, as the Tracker says.
+    /// The favorite action's name and icon, as the Tracker says.
     favorite: String,
+    favorite_icon: String,
     picker: Option<u64>,
     timer: Option<u64>,
     /// A refresh over the shown columns runs, or failed (why).
@@ -145,6 +161,24 @@ pub struct Board {
     cache: Cache,
     account: Option<String>,
     started: bool,
+    /// When the tasks in memory were fetched (or read from cache), in unix seconds.
+    saved_at: i64,
+    /// When boards/columns/sprints were last fetched from Tracker, by any window (0 = unknown).
+    meta_loaded_at: i64,
+    /// The last sprints' read failed: the next refresh reads them again (the sprint shown stays).
+    sprints_due: bool,
+    /// Modified time of the current board's cache file when we last read/wrote it.
+    board_stamp: Option<SystemTime>,
+    /// Tracker poller's `news` file as last seen so remote task updates invalidate the board.
+    news_stamp: Option<SystemTime>,
+    news_seen: i64,
+    /// The tasks read before this (unix seconds) are stale: a change of ours or the poller's
+    /// news ([`Board::dirty`]).
+    stale_since: i64,
+    /// This window polls for all ([`crate::lead`]): it reads the board on news first.
+    leading: bool,
+    /// A failed refresh: the next one by itself not before this (unix seconds).
+    retry_at: i64,
 }
 
 impl Board {
@@ -164,6 +198,7 @@ impl Board {
             only_mine: false,
             selected: None,
             favorite: String::new(),
+            favorite_icon: "agents".to_string(),
             picker: None,
             timer: None,
             refreshing: false,
@@ -176,6 +211,15 @@ impl Board {
             cache: Cache::none(),
             account: None,
             started: false,
+            saved_at: 0,
+            meta_loaded_at: 0,
+            sprints_due: false,
+            board_stamp: None,
+            news_stamp: None,
+            news_seen: 0,
+            stale_since: 0,
+            leading: false,
+            retry_at: 0,
         }
     }
 
@@ -200,12 +244,13 @@ impl Board {
             None => Cache::none(),
         };
         self.account = account;
+        self.news_stamp = self.cache.stamp(NEWS);
+        self.news_seen = self.cache.load::<News>(NEWS).map_or(0, |news| news.data.at);
         true
     }
 
     /// The board the tab opens, from the cache: shown at once, then refreshed over its columns.
-    /// Returns whether it was there, and fresh (read by a window a moment ago).
-    fn load_cached(&mut self) -> Option<bool> {
+    fn load_cached(&mut self) -> bool {
         if self.me.is_none() {
             self.me = self
                 .cache
@@ -218,38 +263,55 @@ impl Board {
                 .load::<Vec<BoardInfo>>(CACHED_BOARDS)
                 .map(|saved| saved.data);
         }
-        let boards = self.boards.as_deref()?;
+        let Some(boards) = self.boards.as_deref() else {
+            return false;
+        };
         let wanted = self
             .current
             .as_ref()
             .map(BoardInfo::key)
             .or_else(|| storage::get::<String>(LAST_BOARD));
-        let key = opening_board(boards, wanted.as_deref(), &self.favorites)?.key();
-        let saved = self.cache.load::<CachedBoard>(&board_name(&key))?;
-        let fresh = time::now() - saved.saved <= FRESH;
-        self.apply(saved.data);
-        Some(fresh)
+        let Some(key) =
+            opening_board(boards, wanted.as_deref(), &self.favorites).map(BoardInfo::key)
+        else {
+            return false;
+        };
+        let file = board_name(&key);
+        let stamp = self.cache.stamp(&file);
+        let Some(saved) = self.cache.load::<CachedBoard>(&file) else {
+            return false;
+        };
+        // Its `meta_at` says whether the board's columns and sprint are due a read: changes made
+        // while Flux was closed show at the first refresh.
+        self.apply(saved.data, saved.saved, stamp);
+        true
     }
 
-    /// The shown board as a window read it a moment ago (this one or another): drawn from the
-    /// cache, no request. False — it wants reading.
-    fn fresh_from_cache(&mut self) -> bool {
-        let key = self
-            .current
-            .as_ref()
-            .map(BoardInfo::key)
-            .unwrap_or_default();
-        match self.cache.load::<CachedBoard>(&board_name(&key)) {
-            Some(saved) if time::now() - saved.saved <= FRESH => {
-                self.apply(saved.data);
-                self.render();
-                true
-            }
-            _ => false,
+    /// Picks up a snapshot written by another Flux window if it is strictly newer than ours.
+    fn sync_from_newer_cache(&mut self) -> bool {
+        let Some(key) = self.current.as_ref().map(BoardInfo::key) else {
+            return false;
+        };
+        let file = board_name(&key);
+        let stamp = self.cache.stamp(&file);
+        if stamp.is_none() || stamp == self.board_stamp {
+            return false;
         }
+        self.board_stamp = stamp;
+        let Some(saved) = self.cache.load::<CachedBoard>(&file) else {
+            return false;
+        };
+        if saved.saved <= self.saved_at {
+            return false;
+        }
+        self.apply(saved.data, saved.saved, stamp);
+        if self.shown {
+            self.render();
+        }
+        true
     }
 
-    fn apply(&mut self, cached: CachedBoard) {
+    fn apply(&mut self, cached: CachedBoard, saved: i64, stamp: Option<SystemTime>) {
         ui::set_title(WINDOW, &trf("Board: {0}", &[&cached.board.name]));
         self.columns_of = Some(cached.board.key());
         self.current = Some(cached.board);
@@ -257,27 +319,57 @@ impl Board {
         self.sprint = cached.sprint;
         self.tasks = cached.tasks;
         self.total = cached.total;
+        self.meta_loaded_at = cached.meta_at;
+        self.saved_at = saved;
+        self.board_stamp = stamp;
         self.phase = Phase::Ready;
     }
 
     /// The board just read, into the cache (the newest boards kept).
-    fn save(&self) {
+    fn save(&mut self) {
         let Some(board) = &self.current else {
             return;
         };
+        let now = time::now();
+        let file = board_name(&board.key());
         let cached = CachedBoard {
             board: board.clone(),
             columns: self.columns.clone(),
             sprint: self.sprint.clone(),
             tasks: self.tasks.clone(),
             total: self.total,
+            meta_at: self.meta_loaded_at,
         };
-        if self
-            .cache
-            .save(&board_name(&board.key()), &cached, time::now())
-        {
+        if self.cache.save(&file, &cached, now) {
+            self.board_stamp = self.cache.stamp(&file);
             self.cache.prune("board-", MAX_FILES);
         }
+        self.saved_at = now;
+    }
+
+    /// The tasks shown predate a change: a refresh is due. The cache's snapshot stays — a window
+    /// that reads after the change shares its read with the others.
+    fn dirty(&self) -> bool {
+        self.saved_at < self.stale_since
+    }
+
+    /// The tasks read before `at` are stale.
+    fn stale_after(&mut self, at: i64) {
+        self.stale_since = self.stale_since.max(at);
+    }
+
+    /// The shown board refreshes by itself: stale tasks — at once in the polling window, after
+    /// [`NEWS_GRACE`] in the others unless they've found a newer read in the cache — or tasks
+    /// older than [`REFRESH_EVERY`]; not before a failed refresh may be tried again.
+    fn refresh_due(&self, now: i64) -> bool {
+        if !self.shown || !matches!(self.phase, Phase::Ready) || now < self.retry_at {
+            return false;
+        }
+        if self.dirty() {
+            return self.leading || now - self.stale_since >= NEWS_GRACE;
+        }
+        let age = now - self.saved_at;
+        age < 0 || age >= REFRESH_EVERY.as_secs() as i64 - 5
     }
 
     pub fn deactivate(&mut self) {
@@ -285,6 +377,19 @@ impl Board {
         for picker in self.open_pickers() {
             picker::close(picker);
         }
+    }
+
+    /// Key of the currently shown or last-opened board (used by MCP tools when `board` is omitted).
+    pub fn active_board_key(&self) -> Option<String> {
+        self.current
+            .as_ref()
+            .map(BoardInfo::key)
+            .or_else(|| storage::get::<String>(LAST_BOARD))
+    }
+
+    /// Keys of favorite boards in user-defined order.
+    pub fn favorites(&self) -> &[String] {
+        &self.favorites
     }
 
     /// The board's pickers that are open.
@@ -318,6 +423,11 @@ impl Board {
         self.me = None;
         self.selected = None;
         self.stale = None;
+        self.saved_at = 0;
+        self.meta_loaded_at = 0;
+        self.sprints_due = false;
+        self.board_stamp = None;
+        self.stale_since = 0;
         self.phase = Phase::Idle;
         if self.shown {
             self.refresh(auth, Scope::All);
@@ -335,10 +445,34 @@ impl Board {
             ui::show(WINDOW);
             // A tab already open doesn't hear "shown" again: the command refreshes it.
             if self.shown {
-                self.refresh(auth, Scope::Tasks);
+                self.refresh(auth, Scope::All);
             }
         }
         Vec::new()
+    }
+
+    /// Periodic check shared with Tracker's poller tick: picks up remote updates (`news`) and
+    /// newer snapshots written by other Flux windows so statuses stay live without restarting.
+    /// The news carries no keys: any of my tasks may be on the board.
+    pub fn tick(&mut self, leading: bool, auth: &Auth) {
+        self.leading = leading;
+        if auth.headers().is_none() || auth.organization().is_none() {
+            return;
+        }
+        self.sync_from_newer_cache();
+        let news = self.cache.stamp(NEWS);
+        if news != self.news_stamp {
+            self.news_stamp = news;
+            if let Some(saved) = self.cache.load::<News>(NEWS)
+                && saved.data.at > self.news_seen
+            {
+                self.news_seen = saved.data.at;
+                self.stale_after(saved.data.at);
+            }
+        }
+        if self.dirty() && self.refresh_due(time::now()) {
+            self.refresh(auth, Scope::Tasks);
+        }
     }
 
     /// The event is the board's: its window's input and visibility, its timer and picker.
@@ -362,25 +496,19 @@ impl Board {
             Event::ToolWindowShown(_) => {
                 self.shown = true;
                 self.start_timer();
-                if self.current.is_none() && auth.headers().is_some() {
-                    // The cached board at once; refreshed over its columns unless it's fresh.
-                    match self.load_cached() {
-                        Some(true) => {
-                            self.render();
-                            return Vec::new();
-                        }
-                        Some(false) => {
-                            self.render();
-                            self.refresh(auth, Scope::Tasks);
-                            return Vec::new();
-                        }
-                        None => {}
+                // The cached view first; the refresh below reconciles it (the board's columns and
+                // sprint too when they're old).
+                if self.current.is_none() && auth.headers().is_some() && self.load_cached() {
+                    self.render();
+                }
+                if matches!(self.phase, Phase::Ready) {
+                    self.sync_from_newer_cache();
+                    let age = time::now() - self.saved_at;
+                    if !self.dirty() && self.meta_loaded_at > 0 && (0..=FRESH).contains(&age) {
+                        return Vec::new();
                     }
                 }
-                if matches!(self.phase, Phase::Ready) && self.fresh_from_cache() {
-                    return Vec::new();
-                }
-                let scope = if self.current.is_none() {
+                let scope = if self.current.is_none() || self.meta_loaded_at == 0 {
                     Scope::All
                 } else {
                     Scope::Tasks
@@ -397,8 +525,11 @@ impl Board {
                 Vec::new()
             }
             Event::Timer(_) => {
-                if self.shown && matches!(self.phase, Phase::Ready) && !self.fresh_from_cache() {
-                    self.refresh(auth, Scope::Tasks);
+                if self.shown && matches!(self.phase, Phase::Ready) {
+                    self.sync_from_newer_cache();
+                    if self.refresh_due(time::now()) {
+                        self.refresh(auth, Scope::Tasks);
+                    }
                 }
                 Vec::new()
             }
@@ -433,20 +564,30 @@ impl Board {
         }
     }
 
-    /// After every call of the plugin: the favorite action's name for the button, and the tasks
-    /// the Tracker changed — the board refreshes when one of them is on it.
-    pub fn tracker_changed(&mut self, favorite: &str, changed: &[String], auth: &Auth) {
+    /// After every call of the plugin: the favorite action's label and icon for the button, and
+    /// the tasks the Tracker (or an MCP tool) changed — when they may show on the board
+    /// ([`touches`]), its tasks are stale even while hidden, and a shown board refreshes at once.
+    pub fn tracker_changed(
+        &mut self,
+        favorite: &str,
+        favorite_icon: &str,
+        changed: &[String],
+        auth: &Auth,
+    ) {
         let mut redraw = false;
-        if favorite != self.favorite {
+        if favorite != self.favorite || favorite_icon != self.favorite_icon {
             self.favorite = favorite.to_string();
+            self.favorite_icon = favorite_icon.to_string();
             redraw = true;
         }
-        let on_board = changed
-            .iter()
-            .any(|key| self.tasks.iter().any(|task| &task.key == key));
-        if self.shown && matches!(self.phase, Phase::Ready) && on_board {
-            self.refresh(auth, Scope::Tasks);
-        } else if redraw && self.shown {
+        if !changed.is_empty() && touches(&self.tasks, self.total, changed) {
+            self.stale_after(time::now());
+            if self.shown && matches!(self.phase, Phase::Ready) {
+                self.refresh(auth, Scope::Tasks);
+                return;
+            }
+        }
+        if redraw && self.shown {
             self.render();
         }
     }
@@ -486,7 +627,7 @@ impl Board {
             {
                 return vec![Intent::RunFavorite(key)];
             }
-            (view::REFRESH, UiEvent::Clicked) => self.refresh(auth, Scope::Board),
+            (view::REFRESH, UiEvent::Clicked) => self.refresh(auth, Scope::All),
             (view::RETRY, UiEvent::Clicked) => self.refresh(auth, Scope::All),
             (view::BROWSER, UiEvent::Clicked) => {
                 let url = match &self.current {
@@ -588,21 +729,27 @@ impl Board {
         // The tab says which board at once; its columns follow when they're read.
         ui::set_title(WINDOW, &trf("Board: {0}", &[&board.name]));
         self.current = Some(board);
+        self.columns.clear();
+        self.columns_of = None;
+        self.sprint = None;
         self.selected = None;
         self.tasks.clear();
+        self.saved_at = 0;
+        self.board_stamp = None;
+        self.stale_since = 0;
         self.phase = Phase::Loading;
         self.refresh(auth, Scope::Board);
     }
 
-    /// Reads what `scope` says and draws the result. Over shown columns a refresh of the tasks
-    /// keeps them while it runs (a thin progress bar) and if it fails (the error over them).
+    /// Reads what `scope` says and draws the result. Over shown columns any refresh keeps them
+    /// visible (a thin progress bar) and shows a stale banner if it fails.
     fn refresh(&mut self, auth: &Auth, scope: Scope) {
         if auth.headers().is_none() {
             self.phase = Phase::SignedOut;
             self.render();
             return;
         }
-        let over_columns = matches!(self.phase, Phase::Ready) && scope == Scope::Tasks;
+        let over_columns = matches!(self.phase, Phase::Ready) && !self.columns.is_empty();
         if over_columns {
             self.refreshing = true;
         } else {
@@ -622,17 +769,27 @@ impl Board {
                 };
             }
             Err(ClientError::SignedOut) => self.phase = Phase::SignedOut,
-            Err(err) if over_columns => self.stale = Some(err.message()),
+            Err(err) if over_columns => {
+                self.stale = Some(err.message());
+                self.retry_at = time::now() + RETRY;
+            }
             Err(err) => self.phase = Phase::Failed(err.message()),
         }
         self.render();
     }
 
     fn load(&mut self, auth: &Auth, scope: Scope) -> Result<(), ClientError> {
+        let now = time::now();
+        let meta_due = self.meta_loaded_at == 0 || now - self.meta_loaded_at >= META_REFRESH_AGE;
+        let effective = if meta_due && scope < Scope::All {
+            Scope::All
+        } else {
+            scope
+        };
         if self.me.is_none() {
             match api::myself(auth) {
                 Ok(value) => {
-                    self.cache.save(CACHED_MYSELF, &value, time::now());
+                    self.cache.save(CACHED_MYSELF, &value, now);
                     self.me = Some(Me::from_myself(&value));
                 }
                 Err(err @ (ClientError::SignedOut | ClientError::Unauthorized)) => return Err(err),
@@ -643,9 +800,9 @@ impl Board {
                 )),
             }
         }
-        if scope == Scope::All || self.boards.is_none() {
+        if effective == Scope::All || self.boards.is_none() {
             let boards = api::boards(auth)?;
-            self.cache.save(CACHED_BOARDS, &boards, time::now());
+            self.cache.save(CACHED_BOARDS, &boards, now);
             self.boards = Some(boards);
         }
         let boards = self.boards.as_deref().unwrap_or_default();
@@ -658,19 +815,27 @@ impl Board {
             self.current = None;
             return Ok(());
         };
-        if scope >= Scope::Board || self.columns_of.as_deref() != Some(board.key().as_str()) {
+        let another_board = self.columns_of.as_deref() != Some(board.key().as_str());
+        if effective >= Scope::Board || another_board {
             self.columns = api::columns(auth, &board.key())?;
-            // A kanban board has no sprints (the API answers so); a failure here only loses the
-            // sprint.
-            let sprints = api::sprints(auth, &board.key()).unwrap_or_else(|err| {
-                log::warn(&format!(
-                    "Couldn't read the board's sprints: {}",
-                    err.message()
-                ));
-                Vec::new()
-            });
-            self.sprint = model::current_sprint(&sprints, &today());
             self.columns_of = Some(board.key());
+            self.meta_loaded_at = now;
+        }
+        if effective >= Scope::Board || another_board || self.sprints_due {
+            // A kanban board has no sprints (the API answers so: an empty list).
+            let read = match api::sprints(auth, &board.key()) {
+                Ok(sprints) => Some(sprints),
+                Err(err @ (ClientError::SignedOut | ClientError::Unauthorized)) => return Err(err),
+                Err(err) => {
+                    log::warn(&format!(
+                        "Couldn't read the board's sprints: {}",
+                        err.message()
+                    ));
+                    None
+                }
+            };
+            (self.sprint, self.sprints_due) =
+                sprint_after(self.sprint.take(), read.as_deref(), another_board, &today());
         }
         let (tasks, total) = api::tasks(auth, &board, self.sprint.as_ref())?;
         self.tasks = tasks;
@@ -850,7 +1015,7 @@ impl Board {
             items.push(
                 picker::item(
                     &format!("delete:{index}"),
-                    &trf("Delete «{0}»", &[&saved[index].name]),
+                    &trf("Delete “{0}”", &[&saved[index].name]),
                 )
                 .icon("trash")
                 .group(&actions),
@@ -972,6 +1137,7 @@ impl Board {
             favorite_board,
             only_mine: self.only_mine,
             favorite: &self.favorite,
+            favorite_icon: &self.favorite_icon,
             me: self.me.as_ref(),
             today: crate::tracker::facts::today(now, crate::time::offset_at(now)),
             language: &language,
@@ -1019,6 +1185,39 @@ fn opening_board<'a>(
                 .max_by(|a, b| a.updated_at.cmp(&b.updated_at))
         })
         .or_else(|| boards.first())
+}
+
+/// The sprint a board filters by after a read of its sprints (`None` — the read failed), and
+/// whether they're due another read: the current one; after a failure the one shown stays —
+/// else the board would show every sprint till the next good read — another board's goes.
+fn sprint_after(
+    shown: Option<Sprint>,
+    read: Option<&[Sprint]>,
+    another_board: bool,
+    today: &str,
+) -> (Option<Sprint>, bool) {
+    match read {
+        Some(sprints) => (model::current_sprint(sprints, today), false),
+        None if another_board => (None, true),
+        None => (shown, true),
+    }
+}
+
+/// Whether a change of these tasks may show on the board: one of them is of a queue its tasks are
+/// of (on it, or planned into its sprint, say). A board read in part, or empty, may have any. A
+/// task of another queue that comes to match the board's filter shows at the periodic refresh.
+fn touches(tasks: &[Issue], total: usize, changed: &[String]) -> bool {
+    if tasks.is_empty() || total > tasks.len() {
+        return true;
+    }
+    let queue = |key: &str| {
+        key.trim()
+            .rsplit_once('-')
+            .map_or(key.trim(), |(queue, _)| queue)
+            .to_ascii_uppercase()
+    };
+    let queues: HashSet<String> = tasks.iter().map(|task| queue(&task.key)).collect();
+    changed.iter().any(|key| queues.contains(&queue(key)))
 }
 
 /// The tasks a board shows: of the sprint (when the tasks say which — a server that filtered by
@@ -1191,5 +1390,77 @@ mod tests {
             visible_tasks(&tasks, Some(&sprint), false, None, &BoardFilter::default()).len(),
             2
         );
+    }
+
+    #[test]
+    fn news_refreshes_the_polling_window_first_and_the_others_share_its_read() {
+        let mut board = Board::new();
+        board.shown = true;
+        board.phase = Phase::Ready;
+        board.saved_at = 1_000;
+        // Fresh tasks, no news: nothing until REFRESH_EVERY.
+        assert!(!board.dirty() && !board.refresh_due(1_030));
+        assert!(board.refresh_due(1_000 + REFRESH_EVERY.as_secs() as i64));
+        // The poller's news at 1 040: the polling window reads at once, another waits.
+        board.stale_after(1_040);
+        assert!(board.dirty());
+        assert!(!board.refresh_due(1_045));
+        assert!(board.refresh_due(1_040 + NEWS_GRACE));
+        board.leading = true;
+        assert!(board.refresh_due(1_041));
+        // Another window's read after the news (picked up from the cache) is enough.
+        board.saved_at = 1_042;
+        assert!(!board.dirty() && !board.refresh_due(1_050));
+        // An older news doesn't make it stale again; a failed refresh waits.
+        board.stale_after(1_000);
+        assert!(!board.dirty());
+        board.stale_after(1_100);
+        board.retry_at = 1_100 + RETRY;
+        assert!(!board.refresh_due(1_120));
+        assert!(board.refresh_due(1_100 + RETRY));
+        // A hidden board waits to be shown.
+        board.shown = false;
+        assert!(!board.refresh_due(2_000));
+    }
+
+    #[test]
+    fn only_changes_that_may_show_on_the_board_refresh_it() {
+        let tasks = vec![issue("WEB-1", None, None), issue("WEB-7", None, None)];
+        let changed = |keys: &[&str]| keys.iter().map(|key| key.to_string()).collect::<Vec<_>>();
+        assert!(touches(&tasks, 2, &changed(&["WEB-7"])));
+        // A task of the board's queue not on it yet: planned into its sprint, say.
+        assert!(touches(&tasks, 2, &changed(&["web-42"])));
+        assert!(!touches(&tasks, 2, &changed(&["TRACK-142"])));
+        assert!(touches(&tasks, 2, &changed(&["TRACK-142", "WEB-1"])));
+        // A board read in part, an empty one: anything may be on it.
+        assert!(touches(&tasks, 700, &changed(&["TRACK-142"])));
+        assert!(touches(&[], 0, &changed(&["TRACK-142"])));
+    }
+
+    #[test]
+    fn a_failed_sprints_read_keeps_the_sprint_shown() {
+        let sprint = |id: i64, status: &str| Sprint {
+            id: Value::from(id),
+            name: format!("Sprint {id}"),
+            status: status.into(),
+            start_date: Some("2026-11-25".into()),
+            end_date: Some("2026-12-08".into()),
+            ..Sprint::default()
+        };
+        let today = "2026-12-02";
+        let shown = Some(sprint(8, "in_progress"));
+        assert_eq!(
+            sprint_after(shown.clone(), None, false, today),
+            (shown.clone(), true)
+        );
+        // Another board's sprint doesn't filter this one.
+        assert_eq!(sprint_after(shown.clone(), None, true, today), (None, true));
+        let read = [sprint(9, "in_progress")];
+        assert_eq!(
+            sprint_after(shown.clone(), Some(&read), false, today),
+            (Some(sprint(9, "in_progress")), false)
+        );
+        // A kanban board: no sprints, read well.
+        assert_eq!(sprint_after(shown, Some(&[]), false, today), (None, false));
     }
 }

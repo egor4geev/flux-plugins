@@ -1,0 +1,25 @@
+{
+  "type": "object",
+  "properties": {
+    "query": {
+      "type": "string",
+      "description": "Yandex Tracker Query Language string, e.g. \"Queue: DE AND Assignee: me()\" or \"Parent: DE-1569\" or \"Sprint: current() AND Tags: backend\". Omit when searching by keys."
+    },
+    "keys": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Explicit list of task keys to fetch (e.g. [\"DE-1569\", \"DE-1570\"]). Alternative to query."
+    },
+    "page": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "1-based page number (default 1)."
+    },
+    "per_page": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 100,
+      "description": "Tasks per page (default 30, max 100)."
+    }
+  }
+}

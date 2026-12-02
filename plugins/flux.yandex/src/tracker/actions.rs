@@ -3,13 +3,14 @@
 //! The board's button is the favorite one — the first marked, else the first. Another plugin (the
 //! task source, [`super::source`]) gets them as a task's actions, each named by its name.
 
+use flux_plugin_api::agents::AgentInfo;
 use flux_plugin_api::tasks::{self, TaskAction};
 #[cfg(not(test))]
-use flux_plugin_api::tr;
+use flux_plugin_api::{tr, trf};
 use serde::Deserialize;
 
 #[cfg(test)]
-use super::facts::tr;
+use super::facts::{tr, trf};
 use super::model::{Comment, Issue, IssueLink, value_text};
 use crate::client;
 use crate::settings;
@@ -35,6 +36,8 @@ pub enum Mode {
 pub struct Action {
     pub name: String,
     pub prompt: String,
+    /// Pinned agent id (empty or `None` = Flux's current default agent).
+    pub agent: Option<String>,
     pub mode: Mode,
     /// Take the task to work first: the status, the branch, the tabs, the timer.
     pub start: bool,
@@ -43,24 +46,109 @@ pub struct Action {
 }
 
 impl Action {
+    /// Pinned agent id, or `None` when the action follows Flux's default agent.
+    pub fn agent_id(&self) -> Option<&str> {
+        self.agent
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+    }
+
     /// The name as the user reads it: the manifest's defaults (Take to Work, Plan) in the user's
     /// language, one's own as written.
     pub fn title(&self) -> String {
         tr(&self.name)
     }
 
+    /// Label shown on card buttons and menus when `agent` is resolved: the built-in "Plan"
+    /// action reads "Plan with {agent}", custom/other actions keep their configured title.
+    pub fn button_title(&self, agent: Option<&AgentInfo>) -> String {
+        if self.name.trim() == "Plan"
+            && let Some(agent) = agent
+        {
+            return trf("Plan with {0}", &[&agent.name]);
+        }
+        self.title()
+    }
+
     /// The action as a task's, for another plugin: its id is its name — the user may reorder the
     /// actions, the name stays — its title as the card's button reads, plan mode, whether the task
-    /// is taken to work first.
+    /// is taken to work first, and its pinned agent (if any).
     pub fn task_action(&self) -> TaskAction {
         let name = self.name.trim();
-        let action = tasks::action(name, &tr(name));
-        let action = if self.mode == Mode::Plan {
-            action.plan()
-        } else {
-            action
-        };
-        if self.start { action.start() } else { action }
+        let mut action = tasks::action(name, &tr(name));
+        if self.mode == Mode::Plan {
+            action = action.plan();
+        }
+        if self.start {
+            action = action.start();
+        }
+        if let Some(agent) = self.agent_id() {
+            action = action.agent(agent);
+        }
+        action
+    }
+}
+
+/// What Flux says of its coding agents: the default one and every registered one.
+#[derive(Clone, Debug, Default)]
+pub struct Agents {
+    pub default: Option<AgentInfo>,
+    pub all: Vec<AgentInfo>,
+}
+
+impl Agents {
+    /// Asks Flux: two calls to its main thread, so not on every event — the Tracker keeps the
+    /// answer until `AgentsChanged` or new settings.
+    pub fn read() -> Self {
+        Agents {
+            default: flux_plugin_api::agents::default(),
+            all: flux_plugin_api::agents::list(),
+        }
+    }
+
+    /// The agent the action runs on ([`resolve_agent`]).
+    pub fn resolve(&self, action: &Action) -> Option<&AgentInfo> {
+        resolve_agent(action, self.default.as_ref(), &self.all)
+    }
+
+    /// The agent of Discuss and of the actions that follow the default: Flux's default, else the
+    /// first enabled one.
+    pub fn first_enabled(&self) -> Option<&AgentInfo> {
+        self.default
+            .as_ref()
+            .filter(|agent| agent.enabled)
+            .or_else(|| self.all.iter().find(|agent| agent.enabled))
+    }
+}
+
+/// Resolves which agent an action will run on: its pinned agent while that one is enabled, else
+/// Flux's default enabled agent; `None` if no coding agent is enabled. A turned-off agent runs
+/// nothing, so an action pinned to one follows the default.
+pub fn resolve_agent<'a>(
+    action: &Action,
+    default: Option<&'a AgentInfo>,
+    all: &'a [AgentInfo],
+) -> Option<&'a AgentInfo> {
+    if let Some(id) = action.agent_id()
+        && let Some(found) = all.iter().find(|agent| agent.id == id && agent.enabled)
+    {
+        return Some(found);
+    }
+    default
+        .filter(|agent| agent.enabled)
+        .or_else(|| all.iter().find(|agent| agent.enabled))
+}
+
+/// The board's button: the favorite action's label and icon for these agents; "Connect an
+/// agent…" when none is enabled, nothing without actions.
+pub fn favorite_button(actions: &[Action], agents: &Agents) -> (String, String) {
+    let Some(action) = favorite(actions) else {
+        return (String::new(), "agents".to_string());
+    };
+    match agents.resolve(action) {
+        Some(agent) => (action.button_title(Some(agent)), agent.icon.clone()),
+        None => (tr("Connect an agent…"), "agents".to_string()),
     }
 }
 
@@ -153,7 +241,10 @@ pub fn fill_prompt(template: &str, data: &PromptData) -> String {
     let values = [
         ("key", issue.key.as_str()),
         ("summary", issue.summary.as_str()),
-        ("description", issue.description.as_deref().unwrap_or_default()),
+        (
+            "description",
+            issue.description.as_deref().unwrap_or_default(),
+        ),
         ("url", url.as_str()),
         ("status", issue.status_name()),
         ("type", &named(&issue.kind)),
@@ -209,7 +300,10 @@ pub fn task_markdown(data: &PromptData) -> String {
     out.push_str(&field("Type", &named(&issue.kind)));
     out.push_str(&field("Priority", &named(&issue.priority)));
     out.push_str(&field("Assignee", &named(&issue.assignee)));
-    out.push_str(&field("Deadline", issue.deadline.as_deref().unwrap_or_default()));
+    out.push_str(&field(
+        "Deadline",
+        issue.deadline.as_deref().unwrap_or_default(),
+    ));
     out.push_str(&field("Link", &client::web_url(&issue.key)));
     if let Some(description) = issue.description.as_deref().filter(|text| !text.is_empty()) {
         out.push_str(&format!("\n## Description\n\n{description}\n"));
@@ -318,7 +412,10 @@ mod tests {
             comments: &[],
             branch: "",
         };
-        assert_eq!(fill_prompt("{key}\n\n{description}\n\n{links}\n\nEnd", &data), "TRACK-142\n\nEnd");
+        assert_eq!(
+            fill_prompt("{key}\n\n{description}\n\n{links}\n\nEnd", &data),
+            "TRACK-142\n\nEnd"
+        );
     }
 
     #[test]
@@ -328,7 +425,11 @@ mod tests {
             favorite,
             ..Action::default()
         };
-        let actions = [action("Plan", false), action("Take", true), action("Other", true)];
+        let actions = [
+            action("Plan", false),
+            action("Take", true),
+            action("Other", true),
+        ];
         assert_eq!(favorite(&actions).unwrap().name, "Take");
         assert_eq!(favorite(&actions[..1]).unwrap().name, "Plan");
         assert!(favorite(&[]).is_none());
@@ -350,20 +451,40 @@ mod tests {
     #[test]
     fn other_plugins_get_the_actions_by_their_names() {
         let actions: Vec<Action> = serde_json::from_str(
-            r#"[{"name": "Take to Work", "prompt": "Do {key}", "mode": "default", "start": true, "favorite": true},
-                {"name": " ДПТ ", "prompt": "Plan {key}", "mode": "plan"}]"#,
+            r#"[{"name": "Take to Work", "prompt": "Do {key}", "agent": "", "mode": "default", "start": true, "favorite": true},
+                {"name": " ДПТ ", "prompt": "Plan {key}", "agent": "gemini", "mode": "plan"}]"#,
         )
         .unwrap();
-        let given: Vec<(String, String, bool, bool)> = actions
+        let given: Vec<(String, String, bool, bool, Option<String>)> = actions
             .iter()
             .map(Action::task_action)
-            .map(|action| (action.id, action.title, action.plan, action.start))
+            .map(|action| {
+                (
+                    action.id,
+                    action.title,
+                    action.plan,
+                    action.start,
+                    action.agent,
+                )
+            })
             .collect();
         assert_eq!(
             given,
             [
-                ("Take to Work".into(), "Take to Work".into(), false, true),
-                ("ДПТ".into(), "ДПТ".into(), true, false),
+                (
+                    "Take to Work".into(),
+                    "Take to Work".into(),
+                    false,
+                    true,
+                    None
+                ),
+                (
+                    "ДПТ".into(),
+                    "ДПТ".into(),
+                    true,
+                    false,
+                    Some("gemini".into())
+                ),
             ]
         );
         // Reordered in the settings, they are found by the same ids.
@@ -377,10 +498,127 @@ mod tests {
     }
 
     #[test]
+    fn resolves_pinned_or_default_agent_and_formats_plan_title() {
+        let claude = AgentInfo {
+            id: "claude".into(),
+            name: "Claude".into(),
+            full_name: "Claude Code".into(),
+            icon: "claude".into(),
+            enabled: true,
+            ready: true,
+            is_default: false,
+            supports_limits: true,
+        };
+        let gemini = AgentInfo {
+            id: "gemini".into(),
+            name: "Gemini".into(),
+            full_name: "Google Gemini".into(),
+            icon: "gemini".into(),
+            enabled: true,
+            ready: true,
+            is_default: true,
+            supports_limits: true,
+        };
+        let all = [claude.clone(), gemini.clone()];
+        let plan = Action {
+            name: "Plan".into(),
+            mode: Mode::Plan,
+            ..Action::default()
+        };
+        let resolved = resolve_agent(&plan, Some(&gemini), &all);
+        assert_eq!(resolved.map(|a| a.id.as_str()), Some("gemini"));
+        assert_eq!(plan.button_title(resolved), "Plan with Gemini");
+
+        let pinned = Action {
+            name: "Plan".into(),
+            agent: Some("claude".into()),
+            mode: Mode::Plan,
+            ..Action::default()
+        };
+        let resolved = resolve_agent(&pinned, Some(&gemini), &all);
+        assert_eq!(resolved.map(|a| a.id.as_str()), Some("claude"));
+        assert_eq!(pinned.button_title(resolved), "Plan with Claude");
+
+        assert!(resolve_agent(&plan, None, &[]).is_none());
+
+        // A turned-off pinned agent: the default runs it, and the button says so.
+        let off = AgentInfo {
+            enabled: false,
+            ..claude.clone()
+        };
+        let all = [off.clone(), gemini.clone()];
+        let resolved = resolve_agent(&pinned, Some(&gemini), &all);
+        assert_eq!(resolved.map(|a| a.id.as_str()), Some("gemini"));
+        assert_eq!(pinned.button_title(resolved), "Plan with Gemini");
+        // No default given: the first enabled one.
+        assert_eq!(
+            resolve_agent(&pinned, None, &all).map(|a| a.id.as_str()),
+            Some("gemini")
+        );
+        // None enabled: nothing, even pinned.
+        assert!(resolve_agent(&pinned, None, std::slice::from_ref(&off)).is_none());
+    }
+
+    #[test]
+    fn the_boards_button_follows_the_enabled_agents() {
+        let agent = |id: &str, name: &str, enabled: bool| AgentInfo {
+            id: id.into(),
+            name: name.into(),
+            full_name: name.into(),
+            icon: id.into(),
+            enabled,
+            ready: true,
+            is_default: false,
+            supports_limits: false,
+        };
+        let actions = [Action {
+            name: "Plan".into(),
+            agent: Some("claude".into()),
+            mode: Mode::Plan,
+            favorite: true,
+            ..Action::default()
+        }];
+        let gemini = agent("gemini", "Gemini", true);
+        let agents = Agents {
+            default: Some(gemini.clone()),
+            all: vec![agent("claude", "Claude", true), gemini.clone()],
+        };
+        assert_eq!(
+            favorite_button(&actions, &agents),
+            ("Plan with Claude".to_string(), "claude".to_string())
+        );
+        let agents = Agents {
+            default: Some(gemini.clone()),
+            all: vec![agent("claude", "Claude", false), gemini],
+        };
+        assert_eq!(
+            favorite_button(&actions, &agents),
+            ("Plan with Gemini".to_string(), "gemini".to_string())
+        );
+        let agents = Agents {
+            default: None,
+            all: vec![agent("claude", "Claude", false)],
+        };
+        assert_eq!(
+            favorite_button(&actions, &agents),
+            ("Connect an agent…".to_string(), "agents".to_string())
+        );
+        assert!(agents.first_enabled().is_none());
+        assert_eq!(
+            favorite_button(&[], &agents),
+            (String::new(), "agents".to_string())
+        );
+    }
+
+    #[test]
     fn history_lines() {
         use serde_json::json;
         assert_eq!(
-            change_line("Статус", &json!({"display": "Открыт"}), &json!({"display": "В работе"})),
+            change_line(
+                "Статус",
+                &json!({"display": "Открыт"}),
+                &json!({"display": "В работе"})
+            ),
             "Статус: Открыт → В работе"
         );
         assert_eq!(change_line("Теги", &json!(null), &json!(["a"])), "Теги: a");

@@ -112,16 +112,34 @@ impl Sprint {
             && starts.is_some_and(|start| start <= today)
             && ends.is_some_and(|end| today <= end)
     }
+    /// Sort key picking the latest sprint when several are active/overlapping: newest `start_date`,
+    /// then highest numeric id / key.
+    fn recency_key(&self) -> (&str, u64, String) {
+        let start = self
+            .start_date
+            .as_deref()
+            .map(|date| date.get(..10).unwrap_or(date))
+            .unwrap_or("");
+        let key = self.key();
+        let numeric = key.parse::<u64>().unwrap_or(0);
+        (start, numeric, key)
+    }
 }
 
-/// The sprint the board shows: the one in progress, else the one whose dates hold today; none
-/// for a kanban board, or a scrum board between sprints (then the board shows all its tasks).
+/// The sprint the board shows: the active sprint covering `today`, else the latest `in_progress`
+/// sprint, else the latest sprint whose dates hold `today`; none for a kanban board or a scrum
+/// board between sprints (then the board shows all its tasks).
 pub fn current_sprint(sprints: &[Sprint], today: &str) -> Option<Sprint> {
-    sprints
-        .iter()
-        .find(|sprint| sprint.in_progress())
-        .or_else(|| sprints.iter().find(|sprint| sprint.covers(today)))
-        .cloned()
+    let pick_latest = |predicate: &dyn Fn(&Sprint) -> bool| {
+        sprints
+            .iter()
+            .filter(|sprint| predicate(sprint))
+            .max_by(|a, b| a.recency_key().cmp(&b.recency_key()))
+            .cloned()
+    };
+    pick_latest(&|s| s.in_progress() && s.covers(today))
+        .or_else(|| pick_latest(&|s| s.in_progress()))
+        .or_else(|| pick_latest(&|s| s.covers(today)))
 }
 
 /// The task is in the sprint (its `sprint` field: one reference or a list of them).
@@ -311,6 +329,32 @@ mod tests {
         assert_eq!(current_sprint(&sprints, "2026-10-14").unwrap().key(), "2");
         assert_eq!(current_sprint(&sprints, "2026-11-01"), None);
         assert_eq!(current_sprint(&[], "2026-10-14"), None);
+    }
+
+    #[test]
+    fn prefers_current_active_sprint_over_older_unclosed_one() {
+        let sprints = vec![
+            Sprint {
+                id: Value::from(12),
+                name: "Sprint 12".into(),
+                status: "in_progress".into(),
+                start_date: Some("2026-09-01".into()),
+                end_date: Some("2026-09-14".into()),
+                ..Sprint::default()
+            },
+            Sprint {
+                id: Value::from(13),
+                name: "Sprint 13".into(),
+                status: "in_progress".into(),
+                start_date: Some("2026-10-07".into()),
+                end_date: Some("2026-10-20".into()),
+                ..Sprint::default()
+            },
+        ];
+        // Both are in_progress; Sprint 13 covers today and is newer.
+        assert_eq!(current_sprint(&sprints, "2026-10-14").unwrap().key(), "13");
+        // Even after end_date, pick the newest in_progress sprint rather than the oldest.
+        assert_eq!(current_sprint(&sprints, "2026-10-25").unwrap().key(), "13");
     }
 
     #[test]

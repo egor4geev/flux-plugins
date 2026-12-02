@@ -139,14 +139,28 @@ pub fn transitions(auth: &Auth, key: &str) -> Result<Vec<Transition>, ClientErro
 
 /// Moves the task by a transition.
 pub fn execute(auth: &Auth, key: &str, transition: &str) -> Result<(), ClientError> {
+    execute_with_comment(auth, key, transition, None)
+}
+
+/// Moves the task by a transition, optionally leaving a Markdown comment in the same request.
+pub fn execute_with_comment(
+    auth: &Auth,
+    key: &str,
+    transition: &str,
+    comment: Option<&str>,
+) -> Result<(), ClientError> {
     let id: String = transition
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
         .collect();
+    let body = match comment.map(str::trim).filter(|c| !c.is_empty()) {
+        Some(text) => json!({ "comment": text }),
+        None => json!({}),
+    };
     client::post(
         auth,
         &format!("issues/{}/transitions/{id}/_execute", key_path(key)?),
-        &json!({}),
+        &body,
     )
     .map(|_| ())
 }

@@ -38,8 +38,10 @@ const FIRST_STEP: Duration = Duration::from_millis(300);
 const STEP_PAUSE: Duration = Duration::from_millis(30);
 /// Who the user is and the queues are read again after this long (seconds).
 const DICTIONARY_AGE: i64 = 12 * 3600;
-/// A shown list is read again after this long at least (seconds; `poll-minutes` if longer).
-const LIST_AGE: i64 = 5 * 60;
+/// A shown list is read again after this long at least (seconds; `poll-minutes` if longer). Once
+/// for all the windows: a window takes the list another one has read from the cache; the poller's
+/// news makes My Tasks stale sooner.
+const LIST_AGE: i64 = 2 * 60;
 /// A list that failed is tried again after this long (seconds).
 const LIST_RETRY: i64 = 60;
 

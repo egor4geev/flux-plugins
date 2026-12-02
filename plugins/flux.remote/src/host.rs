@@ -4,9 +4,10 @@
 //! [`SdkHost`] is the real one, over the SDK; the tests have a fake ([`crate::testing`]), so the
 //! bot's logic runs natively without Flux.
 
+use flux_plugin_api::agents::{self, AgentInfo};
 use flux_plugin_api::remote::{
-    self, Awake, Mode, Project, RegionState, Response, RollbackCheck, Session, SystemState,
-    TranscriptItem, UsageLimits,
+    self, AgentRegion, Awake, Mode, Project, RegionState, Response, RollbackCheck, Session,
+    SystemState, TranscriptItem, UsageLimits,
 };
 use flux_plugin_api::settings::Tone;
 use flux_plugin_api::tasks::{self, Task, TaskRun, TaskStarted};
@@ -17,12 +18,14 @@ use crate::model::ToWindow;
 /// A new session, as the bot asks for it ([`Host::new_session`]).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct NewSession {
+    /// Target coding agent id (`None` = Flux's default agent).
+    pub agent: Option<String>,
     /// The project's folder, absolute.
     pub project: String,
     pub title: Option<String>,
     /// The first message; none — nothing is sent.
     pub prompt: Option<String>,
-    /// Chips, by (label, Markdown Claude reads).
+    /// Chips, by (label, Markdown the agent reads).
     pub attachments: Vec<(String, String)>,
     /// Pictures: absolute paths in the plugin's data folder.
     pub images: Vec<String>,
@@ -75,7 +78,9 @@ pub trait Host {
     /// Tells every window's instance.
     fn broadcast(&mut self, message: &ToWindow);
 
-    // --- Claude for remote work ---
+    // --- Agents for remote work ---
+    /// Every registered coding agent in Flux (enabled/ready/default state).
+    fn agents(&mut self) -> Vec<AgentInfo>;
     fn watch(&mut self, on: bool) -> Result<(), String>;
     fn sessions(&mut self) -> Result<Vec<Session>, String>;
     fn transcript(&mut self, session: &str, count: u32) -> Result<Vec<TranscriptItem>, String>;
@@ -85,7 +90,7 @@ pub trait Host {
     fn set_mode(&mut self, session: &str, mode: Mode) -> Result<(), String>;
     /// `/rename`: the session's title in Flux (its tab); the topic follows its title.
     fn rename(&mut self, session: &str, title: &str) -> Result<(), String>;
-    /// `/delete`: closes the session as the Claude console's Close does — it leaves «Now» for the
+    /// `/delete`: closes the session as the Agents console's Close does — it leaves «Now» for the
     /// history.
     fn close(&mut self, session: &str) -> Result<(), String>;
     /// Opens a session in a project (its window opens in the background): the session's id.
@@ -93,10 +98,12 @@ pub trait Host {
     fn projects(&mut self) -> Result<Vec<Project>, String>;
     fn set_awake(&mut self, awake: Awake) -> Result<(), String>;
     fn system_status(&mut self) -> Result<SystemState, String>;
-    /// The subscription's usage (Flux may ask the CLI: it can take a while).
-    fn limits(&mut self) -> Result<UsageLimits, String>;
-    /// The country check; `check_again` — asks again (the user changed the network).
-    fn region(&mut self, check_again: bool) -> Result<RegionState, String>;
+    /// Subscription usage across every enabled agent that supports limits.
+    fn all_limits(&mut self) -> Result<Vec<UsageLimits>, String>;
+    /// Country check across every enabled agent; `check_again` — asks again after a network change.
+    fn all_regions(&mut self, check_again: bool) -> Result<Vec<AgentRegion>, String>;
+    /// Country check for one agent (`check_again` — asks again).
+    fn agent_region(&mut self, agent: &str, check_again: bool) -> Result<RegionState, String>;
     /// A turn's unified diff.
     fn turn_diff(&mut self, session: &str, turn: u32) -> Result<String, String>;
     /// What rolling a turn back would do.
@@ -247,6 +254,10 @@ impl Host for SdkHost {
         let _ = flux_plugin_api::service::broadcast_json(message);
     }
 
+    fn agents(&mut self) -> Vec<AgentInfo> {
+        agents::list()
+    }
+
     fn watch(&mut self, on: bool) -> Result<(), String> {
         if on {
             remote::watch()
@@ -289,6 +300,9 @@ impl Host for SdkHost {
 
     fn new_session(&mut self, spec: &NewSession) -> Result<String, String> {
         let mut new = remote::new_session(&spec.project);
+        if let Some(agent) = &spec.agent {
+            new = new.agent(agent);
+        }
         if let Some(title) = &spec.title {
             new = new.title(title);
         }
@@ -319,12 +333,16 @@ impl Host for SdkHost {
         remote::system_status()
     }
 
-    fn limits(&mut self) -> Result<UsageLimits, String> {
-        remote::limits()
+    fn all_limits(&mut self) -> Result<Vec<UsageLimits>, String> {
+        remote::all_limits()
     }
 
-    fn region(&mut self, check_again: bool) -> Result<RegionState, String> {
-        remote::region(check_again)
+    fn all_regions(&mut self, check_again: bool) -> Result<Vec<AgentRegion>, String> {
+        remote::all_regions(check_again)
+    }
+
+    fn agent_region(&mut self, agent: &str, check_again: bool) -> Result<RegionState, String> {
+        remote::region(Some(agent), check_again)
     }
 
     fn turn_diff(&mut self, session: &str, turn: u32) -> Result<String, String> {

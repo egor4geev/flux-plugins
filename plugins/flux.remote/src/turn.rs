@@ -106,12 +106,13 @@ pub fn on_press(
         },
         "back" => {
             bot.answer_press(host, query, None);
+            let agent = bot.session_agent(&session);
             match host.check_rollback(&session, turn) {
                 Ok(check) => {
                     let html = format!(
                         "{line}\n\n<b>{}</b>\n{}",
                         render::escape(&host.tr("Roll back the turn?")),
-                        render::escape(&what_goes(host, &check)),
+                        render::escape(&what_goes(host, &agent, &check)),
                     );
                     let data = |choice: &str| keys::encode(Kind::Turn, u64::from(turn), choice);
                     let keyboard = vec![vec![
@@ -154,8 +155,8 @@ pub fn on_press(
 }
 
 /// The question's sentence: «2 files go back to how they were, 1 new file goes to the Trash. Your
-/// edits made after Claude in main.rs go too.»
-fn what_goes(host: &dyn Host, check: &RollbackCheck) -> String {
+/// edits made after Gemini in main.rs go too.»
+fn what_goes(host: &dyn Host, agent: &str, check: &RollbackCheck) -> String {
     let back = check
         .files
         .iter()
@@ -193,11 +194,12 @@ fn what_goes(host: &dyn Host, check: &RollbackCheck) -> String {
             names.push("…".into());
         }
         sentence.push(' ');
-        sentence.push_str(&trf(
-            host,
-            "Edits made after Claude go too: {0}.",
-            &[&names.join(", ")],
-        ));
+        let names = names.join(", ");
+        sentence.push_str(&if agent.is_empty() {
+            trf(host, "Edits made after the agent go too: {0}.", &[&names])
+        } else {
+            trf(host, "Edits made after {0} go too: {1}.", &[&agent, &names])
+        });
     }
     sentence
 }
@@ -293,6 +295,7 @@ mod tests {
                 failed: false,
                 text: String::new(),
                 seconds: 3,
+                context: None,
             },
         )
     }
@@ -317,12 +320,12 @@ mod tests {
         bot.on_claude(&mut host, ended(1, 0));
         let calls = tg.flush(&mut bot, &mut host);
         let call = done(&calls);
-        assert_eq!(call["text"], "✅ Done");
+        assert_eq!(call["text"], "✅ [Claude] Done in 3 s");
         assert!(buttons(&call).is_empty());
         bot.on_claude(&mut host, ended(2, 2));
         let calls = tg.flush(&mut bot, &mut host);
         let call = done(&calls);
-        assert_eq!(call["text"], "✅ Done · 2 files · +6 −2");
+        assert_eq!(call["text"], "✅ [Claude] Done in 3 s · 2 files · +6 −2");
         assert_eq!(buttons(&call), vec![vec!["Diff", "Roll back"]]);
         assert_eq!(button(&call, "Diff"), "d:2:diff");
     }
