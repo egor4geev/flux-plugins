@@ -106,7 +106,7 @@ pub fn on_press(
         },
         "back" => {
             bot.answer_press(host, query, None);
-            let agent = bot.session_agent_or(host, &session);
+            let agent = bot.session_agent(&session);
             match host.check_rollback(&session, turn) {
                 Ok(check) => {
                     let html = format!(
@@ -194,11 +194,12 @@ fn what_goes(host: &dyn Host, agent: &str, check: &RollbackCheck) -> String {
             names.push("…".into());
         }
         sentence.push(' ');
-        sentence.push_str(&trf(
-            host,
-            "Edits made after {0} go too: {1}.",
-            &[&agent, &names.join(", ")],
-        ));
+        let names = names.join(", ");
+        sentence.push_str(&if agent.is_empty() {
+            trf(host, "Edits made after the agent go too: {0}.", &[&names])
+        } else {
+            trf(host, "Edits made after {0} go too: {1}.", &[&agent, &names])
+        });
     }
     sentence
 }

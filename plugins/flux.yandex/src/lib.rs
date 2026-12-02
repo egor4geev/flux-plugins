@@ -119,7 +119,7 @@ impl Plugin for Yandex {
             Event::Timer(id) if self.tick == Some(id) => {
                 let leading = lead::tick(time::now());
                 self.tracker.tick(leading, &self.auth);
-                self.board.tick(&self.auth);
+                self.board.tick(leading, &self.auth);
             }
             Event::ToolCalled(call) => {
                 let active_board = self.board.active_board_key();
@@ -159,7 +159,7 @@ impl Yandex {
         let changed = self.tracker.take_changed_tasks();
         let (favorite_name, favorite_icon) = self.tracker.favorite_action_button();
         self.board
-            .tracker_changed(&favorite_name, &favorite_icon, &changed, &self.auth);
+            .tracker_changed(favorite_name, favorite_icon, &changed, &self.auth);
     }
 
     fn carry_out(&mut self, intents: Vec<Intent>) {

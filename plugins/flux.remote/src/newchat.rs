@@ -38,12 +38,21 @@ pub struct State {
     pending: BTreeMap<u64, Pending>,
     /// `/new` command waiting for an agent choice before creating a topic: key -> (thread, agents).
     picking_new: BTreeMap<u64, (i64, Vec<AgentInfo>)>,
-    /// `/new` command creating a topic for `(agent_id, agent_name, agent_chosen)`.
-    creating: BTreeMap<u64, (String, String, bool)>,
+    /// `/new` command creating a topic: key -> where `/new` was sent, and the topic's agent.
+    creating: BTreeMap<u64, Creating>,
     /// The last key given (they start from the clock: a button of the last run means nothing).
     last_key: u64,
     /// `(mode, agent_name)` each topic's first line shows, by session.
     shown: BTreeMap<String, (Mode, String)>,
+}
+
+/// The topic `/new` asked Telegram for.
+struct Creating {
+    /// Where `/new` was sent: a failure is told there.
+    thread: i64,
+    agent_id: String,
+    agent_name: String,
+    agent_chosen: bool,
 }
 
 /// A new chat waiting for its agent and/or project.
@@ -144,7 +153,7 @@ pub fn start_new_command(bot: &mut Bot, host: &mut dyn Host, thread: i64) {
     }
     if enabled.len() == 1 {
         let agent = &enabled[0];
-        create_new_topic(bot, host, agent.id.clone(), agent.name.clone(), false);
+        create_new_topic(bot, host, thread, agent, false);
         return;
     }
     let key = next_key(bot, host);
@@ -157,23 +166,29 @@ pub fn start_new_command(bot: &mut Bot, host: &mut dyn Host, thread: i64) {
 fn create_new_topic(
     bot: &mut Bot,
     host: &mut dyn Host,
-    agent_id: String,
-    agent_name: String,
+    thread: i64,
+    agent: &AgentInfo,
     agent_chosen: bool,
 ) {
     let Some(chat) = bot.chat() else {
         return;
     };
     let key = next_key(bot, host);
-    let title = trf(host, "New chat: {0}", &[&agent_name]);
-    let color = if agent_id == "gemini" {
+    let title = trf(host, "New chat: {0}", &[&agent.name]);
+    let color = if agent.id == "gemini" {
         telegram::COLORS[0]
     } else {
         telegram::COLORS[1]
     };
-    bot.newchat
-        .creating
-        .insert(key, (agent_id, agent_name, agent_chosen));
+    bot.newchat.creating.insert(
+        key,
+        Creating {
+            thread,
+            agent_id: agent.id.clone(),
+            agent_name: agent.name.clone(),
+            agent_chosen,
+        },
+    );
     bot.call(
         host,
         telegram::create_topic(chat, &title, color),
@@ -323,7 +338,8 @@ pub fn on_press(bot: &mut Bot, host: &mut dyn Host, query: &CallbackQuery, key: 
                 Purpose::new(Module::NewChat, "edit"),
             );
         }
-        create_new_topic(bot, host, agent.id.clone(), agent.name.clone(), true);
+        let agent = agent.clone();
+        create_new_topic(bot, host, thread, &agent, true);
         return;
     }
     let Some(pending) = bot.newchat.pending.get_mut(&key) else {
@@ -544,7 +560,13 @@ pub fn on_answer(bot: &mut Bot, host: &mut dyn Host, tag: &str, result: Result<V
         .strip_prefix("topic:")
         .and_then(|key| key.parse::<u64>().ok())
     {
-        let Some((agent_id, agent_name, agent_chosen)) = bot.newchat.creating.remove(&key) else {
+        let Some(Creating {
+            thread: asked_in,
+            agent_id,
+            agent_name,
+            agent_chosen,
+        }) = bot.newchat.creating.remove(&key)
+        else {
             return;
         };
         match result.and_then(telegram::result::<ForumTopic>) {
@@ -587,7 +609,18 @@ pub fn on_answer(bot: &mut Bot, host: &mut dyn Host, tag: &str, result: Result<V
                 let purpose = Purpose::new(Module::NewChat, format!("ask:{ask_key}"));
                 send(bot, host, thread, &html, Some(&kb), purpose);
             }
-            Err(err) => host.log(&format!("Couldn't create new chat topic: {err:?}")),
+            Err(err) => {
+                host.log(&format!("Couldn't create new chat topic: {err:?}"));
+                let note = host.tr("Couldn't open a topic for the new chat. Try again.");
+                send(
+                    bot,
+                    host,
+                    asked_in,
+                    &render::escape(&note),
+                    None,
+                    Purpose::none(),
+                );
+            }
         }
         return;
     }
@@ -640,11 +673,14 @@ pub fn on_session(bot: &mut Bot, host: &mut dyn Host, session: &Session) {
         .iter_mut()
         .find(|topic| topic.session == session.id)
     {
+        let mut changed = false;
         if !session.agent.is_empty() && topic.agent != session.agent {
             topic.agent = session.agent.clone();
+            changed = true;
         }
         if !session.agent_name.trim().is_empty() && topic.agent_name != session.agent_name {
             topic.agent_name = session.agent_name.clone();
+            changed = true;
         }
         if !session.title.trim().is_empty() && topic.title != title {
             topic.title = title.clone();
@@ -657,6 +693,8 @@ pub fn on_session(bot: &mut Bot, host: &mut dyn Host, session: &Session) {
                 Lane::Topic(thread),
                 Purpose::new(Module::NewChat, format!("rename:{thread}")),
             );
+        } else if changed {
+            bot.save(host);
         }
     }
     // The first line follows the mode and agent name, wherever changed (`/mode`, Flux).
@@ -1000,6 +1038,41 @@ mod tests {
         let spec = host.started.last().unwrap();
         assert_eq!(spec.agent.as_deref(), Some("claude"));
         assert_eq!(spec.project, "/work/flux");
+    }
+
+    #[test]
+    fn a_turned_off_agent_isnt_offered_and_a_failed_topic_is_told() {
+        let mut host = FakeHost::default();
+        let mut gemini = crate::testing::agent_info("gemini", "Gemini", false);
+        gemini.enabled = false;
+        host.agents = vec![crate::testing::agent_info("claude", "Claude", true), gemini];
+        host.projects = vec![project("flux", true)];
+        let mut bot = bound_bot(&mut host);
+        let mut tg = Telegram::default();
+        // One agent on: no question about it.
+        bot.on_update(&mut host, user_message(1, Some(82), "Hi"));
+        let calls = tg.flush(&mut bot, &mut host);
+        assert_eq!(calls[0].1["text"], "Which project?");
+        // `/new` makes the topic at once; Telegram refuses — the user hears of it.
+        bot.on_update(
+            &mut host,
+            user_message(2, Some(crate::testing::GENERAL), "/new"),
+        );
+        assert_eq!(
+            tg.refuse(&mut bot, &mut host, "Bad Request: not enough rights"),
+            "createForumTopic"
+        );
+        let calls = tg.flush(&mut bot, &mut host);
+        let note = calls
+            .iter()
+            .find(|(method, _)| method == "sendMessage")
+            .unwrap();
+        assert_eq!(note.1["message_thread_id"], crate::testing::GENERAL);
+        assert_eq!(
+            note.1["text"],
+            "Couldn't open a topic for the new chat. Try again."
+        );
+        assert!(bot.newchat.creating.is_empty());
     }
 
     #[test]

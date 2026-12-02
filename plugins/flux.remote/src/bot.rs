@@ -70,6 +70,22 @@ pub enum ClaudeEvent {
     AgentsChanged,
 }
 
+/// An agent's name from its id when Flux doesn't name it: «claude» → «Claude»; no id — Claude,
+/// the agent of everything before 0.7.
+pub fn display_name(id: &str) -> String {
+    let id = id.trim();
+    let id = if id.is_empty() {
+        crate::store::LEGACY_AGENT
+    } else {
+        id
+    };
+    let mut chars = id.chars();
+    chars
+        .next()
+        .map(|first| first.to_uppercase().chain(chars).collect())
+        .unwrap_or_default()
+}
+
 pub struct Bot {
     pub tg: Transport,
     pub store: Store,
@@ -153,10 +169,13 @@ impl Bot {
         {
             return found.agent_name.trim().to_string();
         }
-        if let Some(topic) = self.store.topic_by_session(session)
-            && !topic.agent_name.trim().is_empty()
-        {
-            return topic.agent_name.trim().to_string();
+        if let Some(topic) = self.store.topic_by_session(session) {
+            if !topic.agent_name.trim().is_empty() {
+                return topic.agent_name.trim().to_string();
+            }
+            if !topic.agent.trim().is_empty() {
+                return self.known_name(&topic.agent);
+            }
         }
         String::new()
     }
@@ -171,15 +190,17 @@ impl Bot {
         }
     }
 
-    /// Display name of an agent id from the cached list (falling back to the id or `"Agent"`).
-    pub fn agent_name(&self, host: &dyn Host, id: &str) -> String {
-        if let Some(found) = self.agents.iter().find(|agent| agent.id == id) {
-            return found.name.clone();
-        }
-        if !id.trim().is_empty() {
-            return id.trim().to_string();
-        }
-        host.tr("Agent")
+    /// Display name of an agent id from the cached list, or made of the id ([`display_name`]):
+    /// never the generic word, the templates it goes in decline their noun.
+    pub fn agent_name(&self, id: &str) -> String {
+        self.known_name(id)
+    }
+
+    fn known_name(&self, id: &str) -> String {
+        self.agents
+            .iter()
+            .find(|agent| agent.id == id && !agent.name.trim().is_empty())
+            .map_or_else(|| display_name(id), |agent| agent.name.trim().to_string())
     }
 
     /// The owner's private chat; none — not bound yet.

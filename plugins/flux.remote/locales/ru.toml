@@ -62,6 +62,7 @@
 "Continuing here" = "Продолжаем здесь"
 "Continuing the session from Flux." = "Продолжаем сессию из Flux."
 "{0}'s last answer" = "Последний ответ {0}"
+"The agent's last answer" = "Последний ответ агента"
 "Agent" = "Агент"
 "Write here — the messages go to this session. It stays in Flux too." = "Пишите сюда — сообщения уйдут в эту сессию. Во Flux она тоже остаётся."
 "This session is closed in Flux" = "Эта сессия во Flux уже закрыта"
@@ -76,7 +77,8 @@
 # A new chat (newchat.rs)
 "Which agent?" = "Какой агент?"
 "New chat: {0}" = "Новый чат: {0}"
-"No coding agent is enabled in Flux. Connect one in Flux → Settings → Agents and try again." = "Во Flux не включён ни один агент. Подключите его в «Настройки → Агенты» во Flux и попробуйте снова."
+"No coding agent is enabled in Flux. Connect one in Flux → Settings → Agents and try again." = "Во Flux не включён ни один агент. Подключите агента в «Настройки → Агенты» и попробуйте снова."
+"Couldn't open a topic for the new chat. Try again." = "Не получилось создать тему для нового чата. Попробуйте ещё раз."
 "Which project?" = "В каком проекте?"
 "More…" = "Ещё…"
 "Flux knows no projects yet: open one in Flux and write again." = "Во Flux пока нет проектов: откройте проект во Flux и напишите снова."
@@ -84,6 +86,7 @@
 "Another mode" = "Другой режим"
 # The conversation (conversation.rs)
 "Couldn't send it to {0}: {1}" = "Не получилось отправить {0}: {1}"
+"Couldn't send it: {0}" = "Не получилось отправить: {0}"
 "Done in {0}" = "Готово за {0}"
 "{0} s" = "{0} с"
 "{0} min" = "{0} мин"
@@ -242,6 +245,7 @@
 "{0} new files go to the Trash|many" = "{0} новых файлов уйдут в Корзину"
 "Nothing changes on disk" = "На диске ничего не изменится"
 "Edits made after {0} go too: {1}." = "Правки, сделанные после {0}, тоже пропадут: {1}."
+"Edits made after the agent go too: {0}." = "Правки, сделанные после агента, тоже пропадут: {0}."
 # Photos and files from the phone.
 "«{0}» is larger than 20 MB: Telegram doesn't give bots such files. Send a smaller one, or put it in the project." = "«{0}» больше 20 МБ: такие файлы Telegram ботам не отдаёт. Пришлите файл поменьше или положите его в проект."
 "Couldn't download «{0}» from Telegram." = "Не получилось скачать «{0}» из Telegram."

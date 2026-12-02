@@ -12,6 +12,10 @@ use crate::host::Host;
 
 pub const KEY: &str = "state";
 
+/// The agent of everything 0.1.x saved: it knew only Claude.
+pub const LEGACY_AGENT: &str = "claude";
+const LEGACY_AGENT_NAME: &str = "Claude";
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Store {
     /// The bot (its Telegram id) this state belongs to.
@@ -29,7 +33,7 @@ pub struct Store {
     /// The status message in «Общее».
     #[serde(default)]
     pub status_message: Option<i64>,
-    /// Legacy single-agent region message id (migrated into `region_messages["claude"]`).
+    /// 0.1.x's region message (Claude's): read into `region_messages`, written back as its mirror.
     #[serde(default)]
     pub region_message: Option<i64>,
     /// Per-agent region block message in «Общее», keyed by agent id.
@@ -80,17 +84,35 @@ impl Store {
             .load(KEY)
             .and_then(|value| serde_json::from_value(value).ok())
             .unwrap_or_default();
-        if let Some(legacy) = store.region_message.take() {
-            store
-                .region_messages
-                .entry("claude".to_string())
-                .or_insert(legacy);
-        }
+        store.migrate();
         store
     }
 
+    /// The state 0.1.x saved: Claude was the only agent, so its region message and every topic
+    /// without an agent are Claude's. Running it again changes nothing.
+    fn migrate(&mut self) {
+        if let Some(legacy) = self.region_message.take() {
+            self.region_messages
+                .entry(LEGACY_AGENT.to_string())
+                .or_insert(legacy);
+        }
+        for topic in &mut self.topics {
+            if topic.agent.trim().is_empty() {
+                topic.agent = LEGACY_AGENT.to_string();
+            }
+            if topic.agent_name.trim().is_empty() && topic.agent == LEGACY_AGENT {
+                topic.agent_name = LEGACY_AGENT_NAME.to_string();
+            }
+        }
+    }
+
     pub fn save(&self, host: &mut dyn Host) {
-        let value = serde_json::to_value(self).unwrap_or(Value::Null);
+        let mut value = serde_json::to_value(self).unwrap_or(Value::Null);
+        // Claude's region message under the 0.1.x key too: a rollback to 0.1.x still knows it.
+        if let Some(object) = value.as_object_mut() {
+            let legacy = self.region_messages.get(LEGACY_AGENT).copied();
+            object.insert("region_message".into(), serde_json::json!(legacy));
+        }
         host.save(KEY, Some(&value));
     }
 
@@ -156,6 +178,40 @@ mod tests {
         assert!(store.topic_by_thread(1).is_none());
         store.forget_topic(2);
         assert!(store.topic_by_session("b").is_none());
+    }
+
+    #[test]
+    fn state_of_0_1_loads_as_claude_s_and_rolls_back() {
+        let mut host = crate::testing::FakeHost::default();
+        // As 0.1.x saved it: no agents, one region message.
+        host.storage.insert(
+            KEY.into(),
+            serde_json::json!({
+                "bot": 77,
+                "general": 500,
+                "region_message": 42,
+                "topics": [
+                    { "thread": 80, "session": "s1", "project": "/p", "title": "Fix", "head": 81 }
+                ],
+            }),
+        );
+        let store = Store::load(&host);
+        assert_eq!(store.region_messages.get("claude"), Some(&42));
+        let topic = store.topic_by_thread(80).unwrap();
+        assert_eq!(
+            (topic.agent.as_str(), topic.agent_name.as_str()),
+            ("claude", "Claude")
+        );
+        assert_eq!(topic.head, Some(81));
+        // Saved and loaded again: the same; 0.1.x still finds Claude's region message.
+        store.save(&mut host);
+        assert_eq!(host.storage[KEY]["region_message"], 42);
+        assert_eq!(Store::load(&host), store);
+        let mut allowed = store.clone();
+        allowed.region_messages.clear();
+        allowed.save(&mut host);
+        assert!(host.storage[KEY]["region_message"].is_null());
+        assert!(Store::load(&host).region_messages.is_empty());
     }
 
     #[test]

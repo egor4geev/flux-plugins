@@ -148,6 +148,10 @@ pub struct Tracker {
     local_fields: HashMap<String, Vec<FieldMeta>>,
     /// The card shows every field of the task, not only the main ones (`card.all-fields`).
     all_fields: bool,
+    /// Flux's coding agents as last asked ([`Tracker::read_agents`]), and the board's button
+    /// they make with the favorite action: its label and icon.
+    agents: actions::Agents,
+    favorite_button: (String, String),
 }
 
 impl Tracker {
@@ -183,12 +187,15 @@ impl Tracker {
             field_meta: None,
             local_fields: HashMap::new(),
             all_fields: flux_plugin_api::storage::get(ALL_FIELDS).unwrap_or(true),
+            agents: actions::Agents::default(),
+            favorite_button: (String::new(), "agents".to_string()),
         }
     }
 
     /// The start: what the cache has shows at once — the window's content is sent before the
     /// window shows — then the network work runs in the background ([`sync`]).
     pub fn activate(&mut self, auth: &Auth) {
+        self.read_agents();
         self.work.restore();
         self.poll.read_interval();
         self.use_account(auth);
@@ -206,6 +213,7 @@ impl Tracker {
     /// New settings: the poll's interval; `my-query` — My Tasks of the new query (cached, then
     /// read). The account's settings come as [`Tracker::auth_changed`].
     pub fn settings_changed(&mut self, auth: &Auth) {
+        self.read_agents();
         self.poll.read_interval();
         self.work.show_status_item();
         if self.filter == Filter::Mine && self.filter_query() != self.list.query {
@@ -372,8 +380,10 @@ impl Tracker {
         self.render(auth);
     }
 
-    /// Available coding agents or the default agent changed: re-render the card if open.
+    /// Available coding agents or the default agent changed: asked again, the card re-rendered if
+    /// open.
     pub fn agents_changed(&mut self, auth: &Auth) {
+        self.read_agents();
         if self.shown && self.card.is_some() {
             self.render(auth);
         }
@@ -382,33 +392,24 @@ impl Tracker {
     /// The favorite action (`actions`, `favorite`; else the first one) on the task: the board's
     /// button. Opens Settings → Agents if no coding agent is enabled.
     pub fn run_favorite(&mut self, key: &str, auth: &Auth) {
-        let default = flux_plugin_api::agents::default();
-        let all = flux_plugin_api::agents::list();
         let actions = actions::actions();
         if let Some(action) = actions::favorite(&actions).cloned() {
-            if actions::resolve_agent(&action, default.as_ref(), &all).is_none() {
-                flux_plugin_api::agents::open_settings();
-                return;
-            }
+            // `run_action` asks Flux of the agents again and opens Settings → Agents without one.
             self.run_action(key, action, work::Caller::User, auth);
         }
     }
 
-    /// The favorite action's label and icon for the board's card button.
-    pub fn favorite_action_button(&self) -> (String, String) {
-        let default = flux_plugin_api::agents::default();
-        let all = flux_plugin_api::agents::list();
-        let actions = actions::actions();
-        let Some(action) = actions::favorite(&actions) else {
-            return (String::new(), "agents".to_string());
-        };
-        match actions::resolve_agent(action, default.as_ref(), &all) {
-            Some(agent) => (action.button_title(Some(agent)), agent.icon.clone()),
-            None => (
-                flux_plugin_api::tr("Connect an agent…"),
-                "agents".to_string(),
-            ),
-        }
+    /// The favorite action's label and icon for the board's card button, as last computed: the
+    /// board asks after every event, Flux is asked only when its agents or the settings change.
+    pub fn favorite_action_button(&self) -> (&str, &str) {
+        (&self.favorite_button.0, &self.favorite_button.1)
+    }
+
+    /// Asks Flux of its agents and recomputes the board's button: at the start, on
+    /// `AgentsChanged`, on new settings (the actions) and before an action runs.
+    fn read_agents(&mut self) {
+        self.agents = actions::Agents::read();
+        self.favorite_button = actions::favorite_button(&actions::actions(), &self.agents);
     }
 
     /// The keys of the tasks the Tracker changed since the last call (a transition, taking to

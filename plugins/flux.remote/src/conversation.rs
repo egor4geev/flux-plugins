@@ -119,8 +119,12 @@ pub fn send(
             think(bot, host, session);
         }
         Err(err) => {
-            let agent = bot.session_agent_or(host, session);
-            let note = trf(host, "Couldn't send it to {0}: {1}", &[&agent, &err]);
+            let agent = bot.session_agent(session);
+            let note = if agent.is_empty() {
+                trf(host, "Couldn't send it: {0}", &[&err])
+            } else {
+                trf(host, "Couldn't send it to {0}: {1}", &[&agent, &err])
+            };
             send_note(bot, host, thread, &render::escape(&note));
         }
     }
@@ -847,6 +851,30 @@ mod tests {
             calls[0].1["text"],
             "Couldn't send it to Claude: The session is gone"
         );
+    }
+
+    #[test]
+    fn an_unknown_agent_is_never_a_declined_generic_word() {
+        let mut host = FakeHost::default();
+        let mut bot = bot_with_topic(&mut host, 77, "s1");
+        let mut tg = Telegram::default();
+        // A topic 0.1.x saved names no agent: Claude's, once loaded.
+        bot.store.topics[0].agent = String::new();
+        bot.store.topics[0].agent_name = String::new();
+        bot.save(&mut host);
+        bot.store = crate::store::Store::load(&host);
+        assert_eq!(bot.session_agent("s1"), "Claude");
+        // A topic of an agent Flux doesn't name now: made of its id.
+        bot.store.topics[0].agent = "gemini".into();
+        bot.store.topics[0].agent_name = String::new();
+        assert_eq!(bot.session_agent("s1"), "Gemini");
+        // No agent at all: the sentence goes without it.
+        bot.store.topics[0].agent = String::new();
+        host.fail = Some("The session is gone".into());
+        bot.on_update(&mut host, user_message(3, Some(77), "Hi"));
+        let calls = tg.flush(&mut bot, &mut host);
+        let calls = in_topic(&bot, calls);
+        assert_eq!(calls[0].1["text"], "Couldn't send it: The session is gone");
     }
 
     #[test]

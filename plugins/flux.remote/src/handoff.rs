@@ -98,15 +98,15 @@ fn opened(bot: &mut Bot, host: &mut dyn Host, session: &str, topic: ForumTopic) 
         Purpose::new(Module::Handoff, format!("first:{thread}")),
     );
     if let Some(answer) = last_answer(host, session) {
-        let agent_label = if agent_name.trim().is_empty() {
-            host.tr("Agent")
+        let summary = if agent_name.trim().is_empty() {
+            host.tr("The agent's last answer")
         } else {
-            agent_name.trim().to_string()
+            trf(host, "{0}'s last answer", &[&agent_name.trim()])
         };
         let markdown = format!(
             "{}\n\n<details>\n<summary>{}</summary>\n\n{}\n\n</details>",
             host.tr("Continuing the session from Flux."),
-            trf(host, "{0}'s last answer", &[&agent_label]),
+            summary,
             cut(&answer, RICH_LIMIT - 1000)
         );
         bot.call(

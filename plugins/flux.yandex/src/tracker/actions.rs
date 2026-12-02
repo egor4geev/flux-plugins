@@ -90,21 +90,66 @@ impl Action {
     }
 }
 
-/// Resolves which agent an action will run on: returns `None` if no coding agent is enabled.
+/// What Flux says of its coding agents: the default one and every registered one.
+#[derive(Clone, Debug, Default)]
+pub struct Agents {
+    pub default: Option<AgentInfo>,
+    pub all: Vec<AgentInfo>,
+}
+
+impl Agents {
+    /// Asks Flux: two calls to its main thread, so not on every event — the Tracker keeps the
+    /// answer until `AgentsChanged` or new settings.
+    pub fn read() -> Self {
+        Agents {
+            default: flux_plugin_api::agents::default(),
+            all: flux_plugin_api::agents::list(),
+        }
+    }
+
+    /// The agent the action runs on ([`resolve_agent`]).
+    pub fn resolve(&self, action: &Action) -> Option<&AgentInfo> {
+        resolve_agent(action, self.default.as_ref(), &self.all)
+    }
+
+    /// The agent of Discuss and of the actions that follow the default: Flux's default, else the
+    /// first enabled one.
+    pub fn first_enabled(&self) -> Option<&AgentInfo> {
+        self.default
+            .as_ref()
+            .filter(|agent| agent.enabled)
+            .or_else(|| self.all.iter().find(|agent| agent.enabled))
+    }
+}
+
+/// Resolves which agent an action will run on: its pinned agent while that one is enabled, else
+/// Flux's default enabled agent; `None` if no coding agent is enabled. A turned-off agent runs
+/// nothing, so an action pinned to one follows the default.
 pub fn resolve_agent<'a>(
     action: &Action,
     default: Option<&'a AgentInfo>,
     all: &'a [AgentInfo],
 ) -> Option<&'a AgentInfo> {
-    if default.is_none() && all.iter().all(|agent| !agent.enabled) {
-        return None;
-    }
     if let Some(id) = action.agent_id()
-        && let Some(found) = all.iter().find(|agent| agent.id == id)
+        && let Some(found) = all.iter().find(|agent| agent.id == id && agent.enabled)
     {
         return Some(found);
     }
-    default.or_else(|| all.iter().find(|agent| agent.enabled))
+    default
+        .filter(|agent| agent.enabled)
+        .or_else(|| all.iter().find(|agent| agent.enabled))
+}
+
+/// The board's button: the favorite action's label and icon for these agents; "Connect an
+/// agent…" when none is enabled, nothing without actions.
+pub fn favorite_button(actions: &[Action], agents: &Agents) -> (String, String) {
+    let Some(action) = favorite(actions) else {
+        return (String::new(), "agents".to_string());
+    };
+    match agents.resolve(action) {
+        Some(agent) => (action.button_title(Some(agent)), agent.icon.clone()),
+        None => (tr("Connect an agent…"), "agents".to_string()),
+    }
 }
 
 /// The actions of the settings, in order; nameless ones left out.
@@ -495,6 +540,74 @@ mod tests {
         assert_eq!(pinned.button_title(resolved), "Plan with Claude");
 
         assert!(resolve_agent(&plan, None, &[]).is_none());
+
+        // A turned-off pinned agent: the default runs it, and the button says so.
+        let off = AgentInfo {
+            enabled: false,
+            ..claude.clone()
+        };
+        let all = [off.clone(), gemini.clone()];
+        let resolved = resolve_agent(&pinned, Some(&gemini), &all);
+        assert_eq!(resolved.map(|a| a.id.as_str()), Some("gemini"));
+        assert_eq!(pinned.button_title(resolved), "Plan with Gemini");
+        // No default given: the first enabled one.
+        assert_eq!(
+            resolve_agent(&pinned, None, &all).map(|a| a.id.as_str()),
+            Some("gemini")
+        );
+        // None enabled: nothing, even pinned.
+        assert!(resolve_agent(&pinned, None, std::slice::from_ref(&off)).is_none());
+    }
+
+    #[test]
+    fn the_boards_button_follows_the_enabled_agents() {
+        let agent = |id: &str, name: &str, enabled: bool| AgentInfo {
+            id: id.into(),
+            name: name.into(),
+            full_name: name.into(),
+            icon: id.into(),
+            enabled,
+            ready: true,
+            is_default: false,
+            supports_limits: false,
+        };
+        let actions = [Action {
+            name: "Plan".into(),
+            agent: Some("claude".into()),
+            mode: Mode::Plan,
+            favorite: true,
+            ..Action::default()
+        }];
+        let gemini = agent("gemini", "Gemini", true);
+        let agents = Agents {
+            default: Some(gemini.clone()),
+            all: vec![agent("claude", "Claude", true), gemini.clone()],
+        };
+        assert_eq!(
+            favorite_button(&actions, &agents),
+            ("Plan with Claude".to_string(), "claude".to_string())
+        );
+        let agents = Agents {
+            default: Some(gemini.clone()),
+            all: vec![agent("claude", "Claude", false), gemini],
+        };
+        assert_eq!(
+            favorite_button(&actions, &agents),
+            ("Plan with Gemini".to_string(), "gemini".to_string())
+        );
+        let agents = Agents {
+            default: None,
+            all: vec![agent("claude", "Claude", false)],
+        };
+        assert_eq!(
+            favorite_button(&actions, &agents),
+            ("Connect an agent…".to_string(), "agents".to_string())
+        );
+        assert!(agents.first_enabled().is_none());
+        assert_eq!(
+            favorite_button(&[], &agents),
+            (String::new(), "agents".to_string())
+        );
     }
 
     #[test]

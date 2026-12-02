@@ -20,7 +20,7 @@ use flux_plugin_api::{agent, agents, contexts, log, notify, status, storage, tim
 use flux_plugin_api::{tr, trf};
 use serde::{Deserialize, Serialize};
 
-use super::actions::{self, Action, Mode, PromptData};
+use super::actions::{self, Action, Agents, Mode, PromptData};
 #[cfg(test)]
 use super::facts::{tr, trf};
 use super::model::{Comment, Issue, IssueLink, Transition};
@@ -381,13 +381,14 @@ impl Tracker {
     /// Runs an action of the settings on the task: with `start` it takes the task to work first;
     /// the resolved agent gets the prompt filled from the card.
     pub(super) fn run_action(&mut self, key: &str, action: Action, caller: Caller, auth: &Auth) {
-        if matches!(caller, Caller::User) {
-            let default = agents::default();
-            let all = agents::list();
-            if actions::resolve_agent(&action, default.as_ref(), &all).is_none() {
-                agents::open_settings();
-                return;
-            }
+        // A click or another plugin's run: Flux is asked again, an agent may have just been
+        // turned off.
+        self.read_agents();
+        if self.agents.resolve(&action).is_none() {
+            return match caller {
+                Caller::User => agents::open_settings(),
+                Caller::Run { .. } => no_agent(caller),
+            };
         }
         let (issue, links, comments) = match self.task_data(key, auth) {
             Ok(data) => data,
@@ -397,7 +398,15 @@ impl Tracker {
             self.start_work(issue, links, comments, action, caller, auth);
         } else {
             let branch = self.branch_of(&issue);
-            send_prompt(&issue, &links, &comments, &branch, &action, caller);
+            send_prompt(
+                &issue,
+                &links,
+                &comments,
+                &branch,
+                &action,
+                &self.agents,
+                caller,
+            );
         }
     }
 
@@ -531,6 +540,7 @@ impl Tracker {
             &start.comments,
             &branch,
             &start.action,
+            &self.agents,
             start.caller,
         );
         self.mark_changed(&key);
@@ -550,7 +560,7 @@ impl Tracker {
                             );
                         }
                         Caller::Run { notes, .. } => {
-                            let agent_name = action_agent_name(&start.action);
+                            let agent_name = action_agent_name(&start.action, &self.agents);
                             notes.push(branch_note(
                                 start.branch.as_deref().unwrap_or_default(),
                                 start.start_branch.as_deref(),
@@ -612,19 +622,11 @@ impl Tracker {
         let Some(task) = self.work.active().cloned() else {
             return;
         };
-        let default = agents::default();
-        let all_agents = agents::list();
         let agents_group = tr("Agents");
         let mut menu = Picker::menu().item(picker::item("show", &tr("Show Task")).icon("info"));
-        if default.is_none() && all_agents.iter().all(|agent| !agent.enabled) {
-            menu = menu.item(
-                picker::item("connect-agent", &tr("Connect an agent…"))
-                    .icon("agents")
-                    .group(&agents_group),
-            );
-        } else {
+        if let Some(agent) = self.agents.first_enabled() {
             for (index, action) in actions::actions().iter().enumerate() {
-                let resolved = actions::resolve_agent(action, default.as_ref(), &all_agents);
+                let resolved = self.agents.resolve(action);
                 let icon = resolved
                     .map(|agent| agent.icon.as_str())
                     .unwrap_or("agents");
@@ -634,16 +636,17 @@ impl Tracker {
                         .group(&agents_group),
                 );
             }
-            if let Some(agent) = default
-                .as_ref()
-                .or_else(|| all_agents.iter().find(|a| a.enabled))
-            {
-                menu = menu.item(
-                    picker::item("discuss", &trf("Discuss with {0}", &[&agent.name]))
-                        .icon(&agent.icon)
-                        .group(&agents_group),
-                );
-            }
+            menu = menu.item(
+                picker::item("discuss", &trf("Discuss with {0}", &[&agent.name]))
+                    .icon(&agent.icon)
+                    .group(&agents_group),
+            );
+        } else {
+            menu = menu.item(
+                picker::item("connect-agent", &tr("Connect an agent…"))
+                    .icon("agents")
+                    .group(&agents_group),
+            );
         }
         let timer = if task.running {
             tr("Pause the Timer")
@@ -938,12 +941,12 @@ fn new_branch_name(issue: &Issue) -> String {
     text::branch_name(&template, &issue.key, &issue.summary, &kind)
 }
 
-fn action_agent_name(action: &Action) -> String {
-    let default = agents::default();
-    let all = agents::list();
-    actions::resolve_agent(action, default.as_ref(), &all)
+/// The name of the agent the action runs on, for "{0} works on the current branch" (the
+/// nominative: "Agent" when none is enabled).
+fn action_agent_name(action: &Action, agents: &Agents) -> String {
+    agents
+        .resolve(action)
         .map(|agent| agent.name.clone())
-        .or_else(|| action.agent_id().map(str::to_string))
         .unwrap_or_else(|| tr("Agent"))
 }
 
@@ -954,8 +957,13 @@ fn send_prompt(
     comments: &[Comment],
     branch: &str,
     action: &Action,
+    agents: &Agents,
     caller: Caller,
 ) {
+    // The agent the button named: the pinned one while it's enabled, else the default.
+    let Some(agent) = agents.resolve(action) else {
+        return no_agent(caller);
+    };
     let data = PromptData {
         issue,
         links,
@@ -976,20 +984,26 @@ fn send_prompt(
             text::ellipsis(&issue.summary, 60)
         ))
         .prompt(&prompt)
-        .send();
-    if let Some(id) = action.agent_id() {
-        session = session.agent(id);
-    }
+        .send()
+        .agent(&agent.id);
     if action.mode == Mode::Plan {
         session = session.plan_mode();
     }
     match session.start() {
         Ok(id) => caller.opened(id),
-        Err(err) => {
-            let name = action_agent_name(action);
-            caller.failed(&trf("Couldn't open a session with {0}", &[&name]), &err);
-        }
+        Err(err) => caller.failed(
+            &trf("Couldn't open a session with {0}", &[&agent.name]),
+            &err,
+        ),
     }
+}
+
+/// No enabled agent to run the action on.
+fn no_agent(caller: Caller) {
+    caller.failed(
+        &tr("Couldn't open an agent session"),
+        &tr("No agent is enabled: Settings → Agents"),
+    );
 }
 
 /// Logs `minutes` on the task, as if the work started that long ago.

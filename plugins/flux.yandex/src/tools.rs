@@ -381,7 +381,11 @@ impl Tools {
             Ok(columns) => columns,
             Err(err) => return tools::respond(call.id, ToolOutput::error(&err.message())),
         };
-        let sprints = board_api::sprints(auth, &board.key()).unwrap_or_default();
+        // Not "no sprints" on a failure: the board would come without its sprint's filter.
+        let sprints = match board_api::sprints(auth, &board.key()) {
+            Ok(sprints) => sprints,
+            Err(err) => return tools::respond(call.id, ToolOutput::error(&err.message())),
+        };
         let selected_sprint = match args.sprint.as_deref().map(str::trim) {
             Some(s) if s.eq_ignore_ascii_case("all") => None,
             Some(wanted) if !wanted.is_empty() => match resolve_sprint(&sprints, wanted) {
@@ -431,7 +435,7 @@ impl Tools {
             total,
             only_mine,
         );
-        let summary = trf("Board «{0}» — {1} tasks", &[&board.name, &tasks.len()]);
+        let summary = trf("Board “{0}”: {1} tasks", &[&board.name, &tasks.len()]);
         let mut out = ToolOutput::text(&text).summary(&summary);
         if let Some(sprint) = &selected_sprint {
             out = out.detail(&sprint.name);

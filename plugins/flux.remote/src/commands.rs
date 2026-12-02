@@ -42,7 +42,7 @@ use crate::handoff;
 use crate::host::{Host, trf};
 use crate::keys::{self, Kind};
 use crate::newchat::mode_name;
-use crate::render::{cut, escape};
+use crate::render::{MESSAGE_LIMIT, cut, escape, length};
 use crate::telegram::{self, Button, CallbackQuery, Keyboard, Message, TgError};
 use crate::transport::{Lane, Module, Purpose};
 
@@ -589,6 +589,7 @@ fn all_context_html(bot: &Bot, host: &dyn Host) -> String {
     }
     list.sort_by(|a, b| b.updated.cmp(&a.updated).then_with(|| a.id.cmp(&b.id)));
     let mut lines = vec![format!("<b>{}</b>", escape(&host.tr("Context usage")))];
+    let mut used = length(&lines[0]);
     for found in list {
         let Some(ctx) = &found.context else {
             continue;
@@ -611,13 +612,20 @@ fn all_context_html(bot: &Bot, host: &dyn Host) -> String {
             .filter(|m| !m.is_empty())
             .map(|m| format!(" · <code>{}</code>", escape(m)))
             .unwrap_or_default();
-        lines.push(format!(
+        let line = format!(
             "{prefix}<b>{}</b>{model} — <b>{}%</b> ({} / {})",
-            escape(&title),
+            escape(&cut(&title, TITLE_CHARS)),
             ctx.percent,
             fmt_tokens(ctx.used),
             fmt_tokens(ctx.max),
-        ));
+        );
+        // One message: the oldest sessions give way (counted with the tags, so it surely fits).
+        if used + length(&line) + 3 > MESSAGE_LIMIT {
+            lines.push("…".into());
+            break;
+        }
+        used += length(&line) + 1;
+        lines.push(line);
     }
     lines.join("\n")
 }
@@ -736,7 +744,7 @@ fn windows(limits: &UsageLimits) -> impl Iterator<Item = (&'static str, &UsageWi
 /// «<b>Лимиты Claude</b>» / «<b>Лимиты Gemini</b>», with either quota groups or 5h/7d windows.
 fn usage_html(host: &dyn Host, limits: &UsageLimits, now: i64) -> String {
     let agent_name = if limits.agent_name.trim().is_empty() {
-        host.tr("Agent")
+        crate::bot::display_name(&limits.agent)
     } else {
         limits.agent_name.trim().to_string()
     };

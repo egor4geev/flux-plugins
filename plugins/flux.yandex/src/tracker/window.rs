@@ -511,21 +511,13 @@ impl Tracker {
     /// A button per action of the settings (or "Connect an agent…" if no agent is enabled);
     /// with the task in work — Log Time and Close too.
     fn action_buttons(&self, issue: &Issue) -> flux_plugin_api::view::Element {
-        let default = flux_plugin_api::agents::default();
-        let all_agents = flux_plugin_api::agents::list();
         let mut buttons: Vec<flux_plugin_api::view::Element> = Vec::new();
-        if default.is_none() && all_agents.iter().all(|agent| !agent.enabled) {
-            buttons.push(
-                button("connect-agent", &tr("Connect an agent…"))
-                    .icon("agents")
-                    .primary()
-                    .into(),
-            );
-        } else {
+        if let Some(discuss_agent) = self.agents.first_enabled() {
             let all = actions::actions();
             let favorite = actions::favorite(&all).map(|action| action.name.clone());
             for (index, action) in all.iter().enumerate() {
-                let resolved = actions::resolve_agent(action, default.as_ref(), &all_agents);
+                let resolved = self.agents.resolve(action);
+                // Dative: "Sends {0} the prompt" — «Отправляет промпт агенту».
                 let agent_name = resolved
                     .map(|agent| agent.name.clone())
                     .unwrap_or_else(|| tr("the agent"));
@@ -541,20 +533,22 @@ impl Tracker {
                 }
                 buttons.push(button_.into());
             }
-            if let Some(agent) = default
-                .as_ref()
-                .or_else(|| all_agents.iter().find(|a| a.enabled))
-            {
-                buttons.push(
-                    button("discuss", &trf("Discuss with {0}", &[&agent.name]))
-                        .icon(&agent.icon)
-                        .tooltip(&trf(
-                            "Discuss with {0}: the task goes along, you write the question",
-                            &[&agent.name],
-                        ))
-                        .into(),
-                );
-            }
+            buttons.push(
+                button("discuss", &trf("Discuss with {0}", &[&discuss_agent.name]))
+                    .icon(&discuss_agent.icon)
+                    .tooltip(&trf(
+                        "Discuss with {0}: the task goes along, you write the question",
+                        &[&discuss_agent.name],
+                    ))
+                    .into(),
+            );
+        } else {
+            buttons.push(
+                button("connect-agent", &tr("Connect an agent…"))
+                    .icon("agents")
+                    .primary()
+                    .into(),
+            );
         }
         if self.work.active_key().as_deref() == Some(issue.key.as_str()) {
             buttons.push(button("log-time", &tr("Log Time…")).icon("clock").into());

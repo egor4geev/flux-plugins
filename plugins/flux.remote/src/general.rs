@@ -164,7 +164,7 @@ pub fn on_answer(bot: &mut Bot, host: &mut dyn Host, tag: &str, result: Result<V
                     bot.save(host);
                     // Allowed again while it was on its way.
                     if let Ok(RegionState::Allowed) = host.agent_region(&agent, false) {
-                        let agent_name = bot.agent_name(host, &agent);
+                        let agent_name = bot.agent_name(&agent);
                         on_region(
                             bot,
                             host,
@@ -379,7 +379,7 @@ pub fn on_press(
     match host.agent_region(&agent, true) {
         Ok(RegionState::Allowed) => {
             bot.answer_press(host, query, None);
-            let agent_name = bot.agent_name(host, &agent);
+            let agent_name = bot.agent_name(&agent);
             on_region(
                 bot,
                 host,
@@ -527,7 +527,7 @@ pub fn on_region(bot: &mut Bot, host: &mut dyn Host, region: &AgentRegion) {
             };
             bot.save(host);
             let name = if region.agent_name.trim().is_empty() {
-                bot.agent_name(host, &agent)
+                bot.agent_name(&agent)
             } else {
                 region.agent_name.trim().to_string()
             };
@@ -551,7 +551,7 @@ pub fn on_limits(bot: &mut Bot, host: &mut dyn Host, limits: UsageLimits) {
         limits.agent.clone()
     };
     let agent_name = if limits.agent_name.trim().is_empty() {
-        bot.agent_name(host, &agent)
+        bot.agent_name(&agent)
     } else {
         limits.agent_name.trim().to_string()
     };
@@ -875,6 +875,66 @@ mod tests {
         assert_eq!(edit["text"], "✅ Claude works again.");
         assert!(edit.get("reply_markup").is_none());
         assert!(!bot.store.region_messages.contains_key("claude"));
+    }
+
+    #[test]
+    fn each_agent_has_its_own_block_and_0_1_buttons_are_claude_s() {
+        let mut host = FakeHost::default();
+        host.secrets.insert("token".into(), "1:T".into());
+        // 0.1.x left Claude's block in «Общее».
+        host.storage.insert(
+            "state".into(),
+            serde_json::json!({ "bot": 77, "owner": { "id": 5, "name": "Egor (@egor)" },
+                                "general": 500, "region_message": 42 }),
+        );
+        let blocked = |agent: &str, name: &str| AgentRegion {
+            agent: agent.into(),
+            agent_name: name.into(),
+            state: RegionState::Blocked(("RU".into(), format!("{name} isn't available."))),
+        };
+        host.regions = vec![blocked("claude", "Claude"), blocked("gemini", "Gemini")];
+        let mut bot = Bot::new(&host);
+        bot.start(&mut host);
+        settle(&mut bot, &mut host);
+        // Claude's is told already: only Gemini's comes, with its own button.
+        let blocks: Vec<Value> = host
+            .tg_calls()
+            .into_iter()
+            .map(|(_, _, params)| params)
+            .filter(|params| params["text"].as_str().is_some_and(|t| t.starts_with('⛔')))
+            .collect();
+        assert_eq!(blocks.len(), 1, "{blocks:?}");
+        assert_eq!(blocks[0]["text"], "⛔ Gemini isn't available.");
+        assert_eq!(
+            crate::testing::button(&blocks[0], "Check Again"),
+            "g:0:region:gemini"
+        );
+        let gemini = *bot.store.region_messages.get("gemini").unwrap();
+        assert_eq!(bot.store.region_messages.get("claude"), Some(&42));
+        // Gemini goes again: its message says so, Claude's stays.
+        let allowed = AgentRegion {
+            agent: "gemini".into(),
+            agent_name: "Gemini".into(),
+            state: RegionState::Allowed,
+        };
+        bot.on_claude(&mut host, crate::bot::ClaudeEvent::Region(allowed));
+        let (_, edit) = host.last_call("editMessageText").unwrap();
+        assert_eq!(edit["message_id"], gemini);
+        assert_eq!(edit["text"], "✅ Gemini works again.");
+        assert_eq!(bot.store.region_messages.get("claude"), Some(&42));
+        // The button under 0.1.x's message checks Claude.
+        host.regions = Vec::new();
+        bot.on_update(&mut host, crate::testing::press(1, 42, 500, "g:0:region"));
+        assert_eq!(host.claude.last().unwrap(), "region claude true");
+        settle(&mut bot, &mut host);
+        let edit = host
+            .tg_calls()
+            .into_iter()
+            .map(|(_, _, params)| params)
+            .rfind(|params| params["message_id"] == 42)
+            .unwrap();
+        assert_eq!(edit["text"], "✅ Claude works again.");
+        assert!(bot.store.region_messages.is_empty());
     }
 
     #[test]

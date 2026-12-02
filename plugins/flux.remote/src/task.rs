@@ -362,13 +362,19 @@ fn run(bot: &mut Bot, host: &mut dyn Host, key: u64, index: usize) {
     let Some(action) = task.actions.get(index).cloned() else {
         return;
     };
+    // The user's choice; else the action's own agent while it is on — a turned-off one runs
+    // nothing, the chat's agent does.
     let agent = if step.chat.agent_chosen {
         step.chat.agent_id().map(str::to_string)
     } else {
         action
             .agent
             .clone()
-            .filter(|id| !id.trim().is_empty())
+            .filter(|id| {
+                bot.agents
+                    .iter()
+                    .any(|agent| agent.id == *id && agent.enabled)
+            })
             .or_else(|| step.chat.agent_id().map(str::to_string))
     };
     let run = TaskRun {
@@ -735,6 +741,34 @@ mod tests {
             && params["message_thread_id"] == 80
             && params["text"]
                 == "Tasks aren't available: Sign in to Yandex in the plugin's settings."));
+    }
+
+    #[test]
+    fn an_action_of_a_turned_off_agent_runs_with_the_chat_s() {
+        let mut host = FakeHost::default();
+        let mut gemini = crate::testing::agent_info("gemini", "Gemini", false);
+        gemini.enabled = false;
+        host.agents = vec![crate::testing::agent_info("claude", "Claude", true), gemini];
+        let mut tg = Telegram::default();
+        let (mut bot, calls) = at_step(&mut host, &mut tg, "Make it faster");
+        if let Some(tasks) = host.tasks.as_mut() {
+            for task in tasks {
+                task.actions[0].agent = Some("gemini".into());
+            }
+        }
+        let step = edits(&calls)[0].clone();
+        bot.on_update(&mut host, press(3, 101, 80, &button(&step, "My tasks")));
+        let list = edits(&tg.flush(&mut bot, &mut host))[0].clone();
+        bot.on_update(&mut host, press(4, 101, 80, &button(&list, "PLAY-1")));
+        let card = edits(&tg.flush(&mut bot, &mut host))[0].clone();
+        bot.on_update(&mut host, press(5, 101, 80, &button(&card, "Take to Work")));
+        tg.flush(&mut bot, &mut host);
+        assert!(
+            host.claude
+                .contains(&"run PLAY-1 work /work/flux @claude".to_string()),
+            "{:?}",
+            host.claude
+        );
     }
 
     #[test]
