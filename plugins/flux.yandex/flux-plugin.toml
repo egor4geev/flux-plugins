@@ -4,7 +4,7 @@
 # PKCE); the organization is found by itself (Yandex 360) or entered — Yandex 360 or Yandex Cloud.
 id = "flux.yandex"
 name = "Yandex Tracker"
-version = "0.4.0"
+version = "0.4.1"
 api = "0.7"
 authors = ["Egor Ageev"]
 description = "Yandex Tracker in Flux: the board of tasks, a task with its links, comments and history, your own agent actions on a task — Take to Work moves it, makes its branch, opens its tabs and hands your agent your prompt at once; links to tasks in code, commits and agent chats."
@@ -120,7 +120,7 @@ id = "active-task"
 
 # Agent MCP tools (src/tools.rs): exposed to every coding agent (Claude Code, Gemini, …) via
 # Flux's built-in MCP server (`flux`). Read tools run without prompts; write tools (`write = true`)
-# show a confirmation card in the chat before touching Tracker.
+# ask via Flux's confirmation card unless the user turned confirmation off in Settings → Yandex Tracker.
 
 [[tools]]
 name = "my_tasks"
@@ -161,14 +161,14 @@ schema = "tools/list_queues.json"
 [[tools]]
 name = "add_comment"
 title = "Comment on Tracker Task"
-description = "Proposes posting a Markdown comment on a Yandex Tracker task. The comment is never posted automatically: Flux displays a confirmation card in the chat so the user can approve or decline it. Do not retry if declined."
+description = "Posts a Markdown comment on a Yandex Tracker task. Depending on the user's Flux settings, the comment may be posted directly or shown on a confirmation card in the chat for the user to approve or decline — the answer says which. Do not retry if declined."
 schema = "tools/add_comment.json"
 write = true
 
 [[tools]]
 name = "transition_task"
 title = "Change Tracker Task Status"
-description = "Proposes moving a Yandex Tracker task to another status via one of its available transitions (call get_task first to inspect valid transition IDs and target statuses), with an optional Markdown comment. Always shows a confirmation card in the chat before executing."
+description = "Moves a Yandex Tracker task to another status via one of its available transitions (call get_task first to inspect valid transition IDs and target statuses), with an optional Markdown comment. Depending on the user's Flux settings, it may execute directly or show a confirmation card in the chat first — the answer says which. Do not retry if declined."
 schema = "tools/transition_task.json"
 write = true
 
