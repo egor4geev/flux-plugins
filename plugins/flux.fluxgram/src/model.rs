@@ -572,6 +572,8 @@ pub enum Note {
         call: u64,
         card: crate::claude::Card,
     },
+    /// Edit on a service-routed `send_message` card (API 0.8): put the draft into the chat's field.
+    ClaudeDraft(crate::claude::Card),
     /// Reply with Claude (part 6): the session the window that asked opens.
     Session(crate::claude::Reply),
 }

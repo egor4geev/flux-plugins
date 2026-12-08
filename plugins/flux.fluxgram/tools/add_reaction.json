@@ -1,0 +1,18 @@
+{
+  "type": "object",
+  "properties": {
+    "chat": {
+      "type": "string",
+      "description": "The chat's key, as the chats tool lists it: \"<account>:<chat id>\"."
+    },
+    "message_id": {
+      "type": "string",
+      "description": "The id of the message to react to (the [id] of a line read_chat or search_chat showed)."
+    },
+    "emoji": {
+      "type": "string",
+      "description": "The emoji reaction to add (e.g. \"👍\", \"❤️\", \"👀\")."
+    }
+  },
+  "required": ["chat", "message_id", "emoji"]
+}

@@ -30,6 +30,7 @@ mod work;
 
 use std::collections::HashMap;
 
+use flux_plugin_api::automation::{self, TriggerSubscription};
 use flux_plugin_api::{CommandContext, Event};
 
 use crate::auth::Auth;
@@ -152,6 +153,8 @@ pub struct Tracker {
     /// they make with the favorite action: its label and icon.
     agents: actions::Agents,
     favorite_button: (String, String),
+    /// Active automation trigger subscriptions (API 0.8); empty means emit nothing.
+    trigger_subs: Vec<TriggerSubscription>,
 }
 
 impl Tracker {
@@ -189,6 +192,7 @@ impl Tracker {
             all_fields: flux_plugin_api::storage::get(ALL_FIELDS).unwrap_or(true),
             agents: actions::Agents::default(),
             favorite_button: (String::new(), "agents".to_string()),
+            trigger_subs: Vec::new(),
         }
     }
 
@@ -196,6 +200,7 @@ impl Tracker {
     /// window shows — then the network work runs in the background ([`sync`]).
     pub fn activate(&mut self, auth: &Auth) {
         self.read_agents();
+        self.trigger_subs = automation::subscriptions();
         self.work.restore();
         self.poll.read_interval();
         self.use_account(auth);
@@ -203,6 +208,11 @@ impl Tracker {
         if auth.headers().is_some() {
             self.start();
         }
+    }
+
+    /// Updated automation trigger subscriptions from Flux (API 0.8).
+    pub fn triggers_changed(&mut self, subs: Vec<TriggerSubscription>) {
+        self.trigger_subs = subs;
     }
 
     pub fn deactivate(&mut self) {

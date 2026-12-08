@@ -6,8 +6,8 @@
 # locked, every session's questions come there too.
 id = "flux.remote"
 name = "Flux Remote"
-version = "0.2.0"
-api = "0.7"
+version = "0.3.0"
+api = "0.8"
 authors = ["Egor Ageev"]
 description = "Coding agents from your phone: your own Telegram bot runs Flux's agent sessions — a topic per session, answers as they are written, permissions and questions by buttons."
 repository = "https://github.com/egor4geev/flux-plugins"
@@ -18,6 +18,8 @@ service = true
 
 [permissions]
 agent-remote = true
+# Automations (API 0.8): remote approvals, `/flows` status & kill switch, digest notices.
+automations = true
 # «From a task» in a new chat: the tracker's tasks and its agent actions.
 tasks = true
 network = ["api.telegram.org"]

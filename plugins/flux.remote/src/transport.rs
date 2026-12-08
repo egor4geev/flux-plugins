@@ -113,6 +113,7 @@ pub enum Module {
     Turn,
     Inbox,
     Task,
+    Flows,
 }
 
 /// What the transport hands to the bot.

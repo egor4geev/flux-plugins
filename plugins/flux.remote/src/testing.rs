@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 
 use flux_plugin_api::agents::AgentInfo;
+use flux_plugin_api::automation::{ApprovalAction, EngineStatus};
 use flux_plugin_api::remote::{
     AgentRegion, Awake, Mode, Project, RegionState, Response, RollbackCheck, Session, SessionState,
     SystemState, TranscriptItem, UsageLimits,
@@ -71,6 +72,12 @@ pub struct FakeHost {
     pub tasks_error: Option<String>,
     /// What `run_task()` returns; none — a session with [`FakeHost::new_session_id`].
     pub run: Option<Result<TaskStarted, String>>,
+    /// Automation engine calls recorded as readable lines.
+    pub flows: Vec<String>,
+    /// Current automation status returned by `flow_status()`.
+    pub flow_status: EngineStatus,
+    /// Optional error returned by the next automation call.
+    pub flow_error: Option<String>,
 }
 
 /// Each fake's own data folder.
@@ -121,6 +128,14 @@ impl Default for FakeHost {
             tasks: None,
             tasks_error: None,
             run: None,
+            flows: Vec::new(),
+            flow_status: EngineStatus {
+                kill_switch: false,
+                flows: Vec::new(),
+                pending_approvals: Vec::new(),
+                digest: Vec::new(),
+            },
+            flow_error: None,
         }
     }
 }
@@ -572,6 +587,74 @@ impl Host for FakeHost {
                 notes: Vec::new(),
             })
         })
+    }
+
+    fn watch_flows(&mut self, on: bool) -> Result<(), String> {
+        self.flows.push(format!("watch {on}"));
+        match self.flow_error.take() {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
+    fn flow_status(&mut self) -> Result<EngineStatus, String> {
+        if let Some(err) = self.flow_error.take() {
+            return Err(err);
+        }
+        Ok(self.flow_status.clone())
+    }
+
+    fn set_flow_enabled(&mut self, flow_id: &str, enabled: bool) -> Result<(), String> {
+        self.flows.push(format!("enable {flow_id} {enabled}"));
+        if let Some(err) = self.flow_error.take() {
+            return Err(err);
+        }
+        if let Some(flow) = self.flow_status.flows.iter_mut().find(|f| f.id == flow_id) {
+            flow.enabled = enabled;
+        }
+        Ok(())
+    }
+
+    fn set_kill_switch(&mut self, active: bool) -> Result<(), String> {
+        self.flows.push(format!("kill {active}"));
+        if let Some(err) = self.flow_error.take() {
+            return Err(err);
+        }
+        self.flow_status.kill_switch = active;
+        Ok(())
+    }
+
+    fn resolve_approval(
+        &mut self,
+        approval_id: &str,
+        action: &ApprovalAction,
+    ) -> Result<(), String> {
+        let desc = match action {
+            ApprovalAction::Approve => "approve".to_string(),
+            ApprovalAction::Edit(text) => format!("edit:{text}"),
+            ApprovalAction::Reject => "reject".to_string(),
+        };
+        self.flows.push(format!("resolve {approval_id} {desc}"));
+        match self.flow_error.take() {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
+    fn process_digest(&mut self, digest_id: &str) -> Result<(), String> {
+        self.flows.push(format!("digest-process {digest_id}"));
+        match self.flow_error.take() {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
+    fn dismiss_digest(&mut self, digest_id: &str) -> Result<(), String> {
+        self.flows.push(format!("digest-dismiss {digest_id}"));
+        match self.flow_error.take() {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 }
 

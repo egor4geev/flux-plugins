@@ -533,3 +533,15 @@
 "{0} — {1}: «{2}»" = "{0} — {1}: «{2}»"
 "Couldn't open {0}" = "Не удалось открыть {0}"
 "agent" = "агента"
+
+# Automations and reactions (API 0.8)
+"Reaction to a Message" = "Реакция на сообщение"
+"Reaction in «{0}»" = "Реакция в «{0}»"
+"Reaction in «{0}» — added" = "Реакция в «{0}» — поставлена"
+"Reaction in «{0}» — not added" = "Реакция в «{0}» — не поставлена"
+"New Telegram Message" = "Новое сообщение в Telegram"
+"Fires when a new message arrives in a chat marked Available to agents." = "Срабатывает при новом сообщении в чате с доступом для агентов."
+"Telegram Mention" = "Упоминание в Telegram"
+"Fires when someone mentions you in a chat marked Available to agents." = "Срабатывает, когда вас упоминают в чате с доступом для агентов."
+"Telegram Direct Message" = "Личное сообщение в Telegram"
+"Fires when a private direct message arrives in a chat marked Available to agents." = "Срабатывает при личном сообщении в чате с доступом для агентов."

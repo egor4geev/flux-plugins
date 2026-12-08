@@ -802,6 +802,14 @@ impl Feed {
             .collect()
     }
 
+    /// Windows that currently have `key` open as a tab.
+    pub fn windows_for(&self, key: &ChatKey) -> Vec<u64> {
+        self.chats
+            .get(key)
+            .map(|open| open.windows.iter().copied().collect())
+            .unwrap_or_default()
+    }
+
     /// The plugin's media settings (part 4), read at the start and when they change: the open
     /// chats' messages are converted again (what plays by itself, what loops).
     pub fn set_media(&mut self, mut media: MediaOptions) {

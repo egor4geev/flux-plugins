@@ -24,6 +24,8 @@ pub enum Kind {
     Turn,
     /// [`crate::task`]: «Из задачи» in a new chat.
     Task,
+    /// [`crate::flows`]: `/flows`, approvals, kill switch, digest buttons (API 0.8).
+    Flow,
     /// A button that only shows something (an answered request's result).
     Noop,
 }
@@ -40,6 +42,7 @@ impl Kind {
             Kind::Late => 'l',
             Kind::Turn => 'd',
             Kind::Task => 't',
+            Kind::Flow => 'f',
             Kind::Noop => 'x',
         }
     }
@@ -55,6 +58,7 @@ impl Kind {
             "l" => Kind::Late,
             "d" => Kind::Turn,
             "t" => Kind::Task,
+            "f" => Kind::Flow,
             "x" => Kind::Noop,
             _ => return None,
         })

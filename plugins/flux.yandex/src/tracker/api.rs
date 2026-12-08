@@ -29,8 +29,15 @@ pub const LIST_FIELDS: &[&str] = &[
     "deadline",
     "updatedAt",
 ];
-/// News by polling: what a notification says.
-pub const POLL_FIELDS: &[&str] = &["key", "summary", "status", "updatedAt"];
+/// News by polling: what a notification and automation triggers say.
+pub const POLL_FIELDS: &[&str] = &[
+    "key",
+    "summary",
+    "status",
+    "updatedAt",
+    "queue",
+    "createdBy",
+];
 /// The Open Task picker's items.
 pub const PICKER_FIELDS: &[&str] = &["key", "summary", "status"];
 
@@ -171,6 +178,42 @@ pub fn comments(auth: &Auth, key: &str) -> Result<Vec<Comment>, ClientError> {
         auth,
         &format!("issues/{}/comments?perPage=100", key_path(key)?),
     )?)
+}
+
+/// Fetches the newest comment on `key` by following `id=` pagination past the first 100 comments
+/// (capped at 10 pages so huge threads never stall the poller).
+pub fn latest_comment(auth: &Auth, key: &str) -> Result<Option<Comment>, ClientError> {
+    const MAX_COMMENT_PAGES: usize = 10;
+    let safe_key = key_path(key)?;
+    let mut after_id: Option<String> = None;
+    let mut latest: Option<Comment> = None;
+    for _ in 0..MAX_COMMENT_PAGES {
+        let mut path = format!("issues/{safe_key}/comments?perPage=100");
+        if let Some(after) = &after_id {
+            let clean: String = after.chars().filter(char::is_ascii_alphanumeric).collect();
+            if !clean.is_empty() {
+                path.push_str(&format!("&id={clean}"));
+            }
+        }
+        let page: Vec<Comment> = parse(client::get(auth, &path)?)?;
+        crate::lead::beat(crate::time::now());
+        let count = page.len();
+        if let Some(last) = page.into_iter().last() {
+            let next_id = match &last.id {
+                Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+                Value::Number(n) => Some(n.to_string()),
+                _ => None,
+            };
+            latest = Some(last);
+            if count < 100 || next_id.is_none() || next_id == after_id {
+                break;
+            }
+            after_id = next_id;
+        } else {
+            break;
+        }
+    }
+    Ok(latest)
 }
 
 /// Adds a comment in Markdown.

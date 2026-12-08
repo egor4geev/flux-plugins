@@ -427,7 +427,7 @@ mod tests {
         // The search's path asks for them.
         assert_eq!(
             crate::tracker::api::search_path(100, 1, POLL_FIELDS),
-            "issues/_search?perPage=100&fields=key,summary,status,updatedAt"
+            "issues/_search?perPage=100&fields=key,summary,status,updatedAt,queue,createdBy"
         );
         assert_eq!(
             crate::tracker::api::search_path(100, 3, &[]),

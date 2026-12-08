@@ -5,8 +5,8 @@
 # the windows draw them.
 id = "flux.fluxgram"
 name = "FluxGram"
-version = "0.2.1"
-api = "0.7"
+version = "0.3.0"
+api = "0.8"
 authors = ["Egor Ageev"]
 description = "Unofficial Telegram client: works through the Telegram API. Your chats and groups in Flux — several accounts, only the chats you add."
 repository = "https://github.com/egor4geev/flux-plugins"
@@ -104,18 +104,23 @@ name = "chats"
 title = "Chats"
 description = "Lists the Telegram chats the user made available to agents in FluxGram, across their accounts: each chat's key (for read_chat and search_chat), title, kind (private chat, group, channel, bot, saved messages), the account, the unread count and the last message. Call it first when the user asks about their chats or messages. Other chats can't be read: the user turns a chat on with «Available to agents» in its ⋯ menu."
 schema = "tools/chats.json"
+foreign-text = true
 
 [[tools]]
 name = "read_chat"
 title = "Read Chat"
 description = "Reads a page of a chat's messages (one per line, oldest to newest: [id] date author (reply to [id]) (forwarded from …) (edited): text; media described; the user's own messages as You). With no before or around: the newest messages. To go further back, call again with before = the id the page ends with («Older: before=…») until you understand the context. around = a message's id: the page around an old message. The chat's key comes from the chats tool."
 schema = "tools/read_chat.json"
+target-arg = "chat"
+foreign-text = true
 
 [[tools]]
 name = "search_chat"
 title = "Search Chats"
 description = "Searches the messages of one chat (chat = its key) or of every chat available to agents (no chat) for words; the matches newest first, in read_chat's line format, with their ids — read_chat with around = an id shows a match in its context. For more matches of a chat, call again with its chat and before, as the answer says."
 schema = "tools/search_chat.json"
+target-arg = "chat"
+foreign-text = true
 
 [[tools]]
 name = "send_message"
@@ -123,6 +128,36 @@ title = "Message to a Chat"
 description = "Sends a message to a chat available to agents (chat = its key from the chats tool), as a reply to a message (reply_to = its id) or a new one. Depending on the user's Flux settings, the message may be sent directly or shown on a confirmation card in this chat for the user to send, edit in the chat's field, or decline — the answer says which; after an edit or a decline, don't send it again. Read the chat first (read_chat) so the reply fits the conversation; write in the chat's language and tone."
 schema = "tools/send_message.json"
 write = true
+target-arg = "chat"
+foreign-text = false
+
+[[tools]]
+name = "add_reaction"
+title = "Reaction to a Message"
+description = "Adds an emoji reaction to a message in a chat available to agents (chat = its key from the chats tool, message_id = the [id] of the message, emoji = a single emoji such as 👍 or 👀). Depending on the user's Flux settings, the reaction may be added directly or shown on a confirmation card."
+schema = "tools/add_reaction.json"
+write = true
+target-arg = "chat"
+foreign-text = false
+
+# Automations (API 0.8): triggers emit only for chats marked "Available to agents" (never hidden).
+[[triggers]]
+id = "new-message"
+title = "New Telegram Message"
+description = "Fires when a new message arrives in a chat marked Available to agents."
+source = "other-person"
+
+[[triggers]]
+id = "mention"
+title = "Telegram Mention"
+description = "Fires when someone mentions you in a chat marked Available to agents."
+source = "other-person"
+
+[[triggers]]
+id = "direct-message"
+title = "Telegram Direct Message"
+description = "Fires when a private direct message arrives in a chat marked Available to agents."
+source = "other-person"
 
 # Settings → FluxGram → Media (part 4): what plays by itself, what downloads by itself, the cache.
 [[commands]]

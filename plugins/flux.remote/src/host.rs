@@ -5,6 +5,7 @@
 //! bot's logic runs natively without Flux.
 
 use flux_plugin_api::agents::{self, AgentInfo};
+use flux_plugin_api::automation::{self, ApprovalAction, EngineStatus};
 use flux_plugin_api::remote::{
     self, AgentRegion, Awake, Mode, Project, RegionState, Response, RollbackCheck, Session,
     SystemState, TranscriptItem, UsageLimits,
@@ -121,6 +122,19 @@ pub trait Host {
     /// Runs a source's action on a task in a project, as at the computer but asking nothing; waits
     /// for it (up to about a minute): the session it opened and its notes.
     fn run_task(&mut self, run: &TaskRun) -> Result<TaskStarted, String>;
+
+    // --- Automations (API 0.8, `automations` permission) ---
+    fn watch_flows(&mut self, on: bool) -> Result<(), String>;
+    fn flow_status(&mut self) -> Result<EngineStatus, String>;
+    fn set_flow_enabled(&mut self, flow_id: &str, enabled: bool) -> Result<(), String>;
+    fn set_kill_switch(&mut self, active: bool) -> Result<(), String>;
+    fn resolve_approval(
+        &mut self,
+        approval_id: &str,
+        action: &ApprovalAction,
+    ) -> Result<(), String>;
+    fn process_digest(&mut self, digest_id: &str) -> Result<(), String>;
+    fn dismiss_digest(&mut self, digest_id: &str) -> Result<(), String>;
 }
 
 /// A translated template with `{0}`, `{1}`… filled in.
@@ -371,5 +385,41 @@ impl Host for SdkHost {
 
     fn run_task(&mut self, run: &TaskRun) -> Result<TaskStarted, String> {
         tasks::run_with(run)
+    }
+
+    fn watch_flows(&mut self, on: bool) -> Result<(), String> {
+        if on {
+            automation::watch()
+        } else {
+            automation::unwatch()
+        }
+    }
+
+    fn flow_status(&mut self) -> Result<EngineStatus, String> {
+        automation::status()
+    }
+
+    fn set_flow_enabled(&mut self, flow_id: &str, enabled: bool) -> Result<(), String> {
+        automation::set_flow_enabled(flow_id, enabled)
+    }
+
+    fn set_kill_switch(&mut self, active: bool) -> Result<(), String> {
+        automation::set_kill_switch(active)
+    }
+
+    fn resolve_approval(
+        &mut self,
+        approval_id: &str,
+        action: &ApprovalAction,
+    ) -> Result<(), String> {
+        automation::resolve_approval(approval_id, action)
+    }
+
+    fn process_digest(&mut self, digest_id: &str) -> Result<(), String> {
+        automation::process_digest(digest_id)
+    }
+
+    fn dismiss_digest(&mut self, digest_id: &str) -> Result<(), String> {
+        automation::dismiss_digest(digest_id)
     }
 }

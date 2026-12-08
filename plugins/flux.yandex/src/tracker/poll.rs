@@ -16,12 +16,14 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use flux_plugin_api::automation::{self, EventSource, TriggerEvent, is_subscribed};
 use flux_plugin_api::{log, notify, tr, trf};
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 use super::Tracker;
 use super::api::{self, Search};
-use super::model::Issue;
+use super::model::{Comment, Issue, Myself};
 use crate::auth::Auth;
 use crate::cache::Cache;
 use crate::client::ClientError;
@@ -132,13 +134,17 @@ pub(super) enum Kind {
     Summoned,
 }
 
-/// A notification to send.
+/// A notification to send (and, when subscribed, an automation trigger to emit).
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Notice {
     pub kind: Kind,
     pub key: String,
     pub summary: String,
     pub status: String,
+    pub status_key: String,
+    pub queue: String,
+    pub author: String,
+    pub updated_at: Option<String>,
 }
 
 /// What a poll's answers mean against the baseline.
@@ -167,11 +173,39 @@ pub(super) fn compare(
     quiet: impl Fn(&str) -> bool,
 ) -> Found {
     let mut found = Found::default();
-    let notice = |kind, issue: &Issue| Notice {
-        kind,
-        key: issue.key.clone(),
-        summary: issue.summary.clone(),
-        status: issue.status_name().to_string(),
+    let notice = |kind, issue: &Issue| {
+        let status_key = issue
+            .status
+            .as_ref()
+            .map(|status| status.key_or_id())
+            .unwrap_or_default();
+        let queue = issue
+            .queue
+            .as_ref()
+            .map(|q| q.key_or_id())
+            .filter(|q| !q.is_empty())
+            .unwrap_or_else(|| {
+                issue
+                    .key
+                    .split_once('-')
+                    .map(|(prefix, _)| prefix.to_string())
+                    .unwrap_or_default()
+            });
+        let author = issue
+            .created_by
+            .as_ref()
+            .map(|u| u.display.clone())
+            .unwrap_or_default();
+        Notice {
+            kind,
+            key: issue.key.clone(),
+            summary: issue.summary.clone(),
+            status: issue.status_name().to_string(),
+            status_key,
+            queue,
+            author,
+            updated_at: issue.updated_at.clone(),
+        }
     };
     if let Some(answer) = mine {
         // Anything updated since the last poll is a change of the lists.
@@ -253,9 +287,18 @@ impl Tracker {
         let notify_assigned = settings::on(NOTIFY_ASSIGNED);
         let notify_status = settings::on(NOTIFY_STATUS);
         let notify_summoned = settings::on(NOTIFY_SUMMONED);
+        let trigger_assigned = is_subscribed(&self.trigger_subs, "assigned");
+        let trigger_board = is_subscribed(&self.trigger_subs, "board-update");
+        let trigger_summoned = is_subscribed(&self.trigger_subs, "summoned");
         let now = time::now();
-        if !(notify_assigned || notify_status || notify_summoned) {
-            // Nothing to tell: no polling; the next one (notifications on again) only learns.
+        if !(notify_assigned
+            || notify_status
+            || notify_summoned
+            || trigger_assigned
+            || trigger_board
+            || trigger_summoned)
+        {
+            // Nothing to tell: no polling; the next one (notifications/triggers on again) only learns.
             self.poll.baseline = None;
             self.poll.next_try = now + self.poll.interval;
             return;
@@ -298,14 +341,22 @@ impl Tracker {
         self.poll.quiet.clear();
         let news: Vec<Notice> = found
             .news
-            .into_iter()
+            .iter()
             .filter(|notice| match notice.kind {
                 Kind::Assigned => notify_assigned,
                 Kind::Status => notify_status,
                 Kind::Summoned => notify_summoned,
             })
+            .cloned()
             .collect();
         tell(&news);
+        self.emit_triggers(
+            auth,
+            &found.news,
+            trigger_assigned,
+            trigger_board,
+            trigger_summoned,
+        );
         if found.changed {
             self.list.stale = true;
             // The list first, then the news: the other windows find it in the cache.
@@ -368,6 +419,44 @@ impl Tracker {
         })
     }
 
+    /// Emits subscribed API 0.8 automation triggers from the leader poll's detected changes.
+    fn emit_triggers(
+        &self,
+        auth: &Auth,
+        notices: &[Notice],
+        trigger_assigned: bool,
+        trigger_board: bool,
+        trigger_summoned: bool,
+    ) {
+        if !(trigger_assigned || trigger_board || trigger_summoned) || notices.is_empty() {
+            return;
+        }
+        let mut comment_fetches = 0usize;
+        for notice in notices {
+            let subscribed = match notice.kind {
+                Kind::Assigned => trigger_assigned,
+                Kind::Status => trigger_board,
+                Kind::Summoned => trigger_summoned,
+            };
+            if !subscribed {
+                continue;
+            }
+            let latest_comment = if notice.kind == Kind::Summoned && comment_fetches < 10 {
+                comment_fetches += 1;
+                api::latest_comment(auth, &notice.key).ok().flatten()
+            } else {
+                None
+            };
+            let event = build_trigger_event(notice, latest_comment.as_ref(), self.me.as_ref());
+            if let Err(err) = automation::emit(&event) {
+                log::warn(&format!(
+                    "Couldn't emit automation trigger for {}: {err}",
+                    notice.key
+                ));
+            }
+        }
+    }
+
     /// The plugin changed the task: its next change isn't news — in this window and the leader.
     pub(super) fn quiet(&mut self, key: &str) {
         self.poll.quiet.insert(key.to_string());
@@ -395,6 +484,112 @@ impl Tracker {
             );
         }
         keys
+    }
+}
+
+/// Converts a JSON value (`id` / `uid`) to a compact string for `event_id` and self-echo checks.
+fn value_id_string(value: &Value) -> Option<String> {
+    match value {
+        Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+/// Checks whether a comment was written by the signed-in user (strictly by uid or login, never
+/// by display name alone so two people with the same name don't mask each other).
+fn comment_is_from_me(comment: &Comment, me: Option<&Myself>) -> bool {
+    let (Some(author), Some(me)) = (comment.created_by.as_ref(), me) else {
+        return false;
+    };
+    if let (Some(a_id), Some(m_id)) = (value_id_string(&author.id), value_id_string(&me.uid))
+        && a_id == m_id
+    {
+        return true;
+    }
+    if let Some(key) = author.key.as_deref()
+        && !me.login.is_empty()
+        && key.eq_ignore_ascii_case(&me.login)
+    {
+        return true;
+    }
+    false
+}
+
+/// Builds an API 0.8 [`TriggerEvent`] for a Tracker poll notice with a real parsed timestamp and
+/// an `event_id` that changes on every new comment/update/status transition.
+pub(super) fn build_trigger_event(
+    notice: &Notice,
+    latest_comment: Option<&Comment>,
+    me: Option<&Myself>,
+) -> TriggerEvent {
+    let trigger_id = match notice.kind {
+        Kind::Summoned => "summoned",
+        Kind::Assigned => "assigned",
+        Kind::Status => "board-update",
+    };
+    let comment_id = latest_comment
+        .and_then(|c| value_id_string(&c.id))
+        .unwrap_or_default();
+    let comment_text = latest_comment.map(|c| c.text.clone()).unwrap_or_default();
+    let author = latest_comment
+        .and_then(|c| c.created_by.as_ref())
+        .map(|u| u.display.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| notice.author.clone());
+
+    let updated_token = notice
+        .updated_at
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let event_id = match notice.kind {
+        Kind::Summoned => match (!comment_id.is_empty(), updated_token) {
+            (true, Some(updated)) => format!("summoned:{}:{comment_id}:{updated}", notice.key),
+            (true, None) => format!("summoned:{}:{comment_id}", notice.key),
+            (false, Some(updated)) => format!("summoned:{}:{updated}", notice.key),
+            (false, None) => format!("summoned:{}:summon", notice.key),
+        },
+        Kind::Assigned => {
+            let suffix = updated_token.unwrap_or(notice.status_key.as_str());
+            format!("assigned:{}:{suffix}", notice.key)
+        }
+        Kind::Status => {
+            let suffix = updated_token.unwrap_or("status");
+            format!("board-update:{}:{}:{suffix}", notice.key, notice.status_key)
+        }
+    };
+
+    let created_at_unix = latest_comment
+        .and_then(|c| c.created_at.as_deref())
+        .and_then(time::parse_iso)
+        .or_else(|| notice.updated_at.as_deref().and_then(time::parse_iso))
+        .and_then(|ts| u64::try_from(ts).ok())
+        .filter(|&ts| ts > 0);
+
+    let self_echo = latest_comment.is_some_and(|c| comment_is_from_me(c, me));
+    let url = format!("https://tracker.yandex.ru/{}", notice.key);
+    let payload = json!({
+        "key": notice.key,
+        "summary": notice.summary,
+        "queue": notice.queue,
+        "status": notice.status,
+        "author": author,
+        "comment_id": comment_id,
+        "comment_text": comment_text,
+        "url": url,
+    })
+    .to_string();
+
+    TriggerEvent {
+        trigger_id: trigger_id.to_string(),
+        event_id,
+        source: EventSource::OtherPerson,
+        self_echo,
+        origin_target: Some(notice.key.clone()),
+        label: Some(notice.key.clone()),
+        payload,
+        created_at_unix,
     }
 }
 
@@ -639,5 +834,105 @@ mod tests {
         poll.refresh(&cache);
         assert_eq!(poll.baseline.as_ref().map(|base| base.at), Some(900));
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn trigger_events_use_real_timestamps_and_unique_ids() {
+        let notice = Notice {
+            kind: Kind::Summoned,
+            key: "DE-1569".into(),
+            summary: "Fix pipeline".into(),
+            status: "In Progress".into(),
+            status_key: "inProgress".into(),
+            queue: "DE".into(),
+            author: "Alice".into(),
+            updated_at: Some("2026-10-14T10:00:00.000+0300".into()),
+        };
+        let comment1 = Comment {
+            id: json!(9001),
+            text: "@egor please check".into(),
+            created_by: Some(Named {
+                id: json!(42),
+                key: Some("bob".into()),
+                display: "Bob".into(),
+            }),
+            created_at: Some("2026-10-14T10:05:00.000+0300".into()),
+        };
+        let comment2 = Comment {
+            id: json!(9002),
+            text: "@egor another question".into(),
+            created_by: Some(Named {
+                id: json!(99),
+                key: Some("egor".into()),
+                display: "Egor".into(),
+            }),
+            created_at: Some("2026-10-14T10:06:00.000+0300".into()),
+        };
+        let me = Myself {
+            uid: json!(99),
+            login: "egor".into(),
+            display: "Egor".into(),
+            email: "egor@example.com".into(),
+        };
+
+        let ev1 = build_trigger_event(&notice, Some(&comment1), Some(&me));
+        let ev2 = build_trigger_event(&notice, Some(&comment2), Some(&me));
+        assert_eq!(
+            ev1.event_id,
+            "summoned:DE-1569:9001:2026-10-14T10:00:00.000+0300"
+        );
+        assert_eq!(
+            ev2.event_id,
+            "summoned:DE-1569:9002:2026-10-14T10:00:00.000+0300"
+        );
+        assert_ne!(ev1.event_id, ev2.event_id);
+        assert_eq!(ev1.origin_target.as_deref(), Some("DE-1569"));
+        assert_eq!(ev1.label.as_deref(), Some("DE-1569"));
+        assert_eq!(
+            ev1.created_at_unix,
+            Some(time::parse_iso("2026-10-14T10:05:00.000+0300").unwrap() as u64)
+        );
+        assert!(!ev1.self_echo);
+        assert!(ev2.self_echo);
+
+        // Another person with the same display name but different uid/login must NOT be self_echo.
+        let namesake = Comment {
+            id: json!(9003),
+            text: "@egor ping".into(),
+            created_by: Some(Named {
+                id: json!(12345),
+                key: Some("other-egor".into()),
+                display: "Egor".into(),
+            }),
+            created_at: Some("2026-10-14T10:07:00.000+0300".into()),
+        };
+        let ev_namesake = build_trigger_event(&notice, Some(&namesake), Some(&me));
+        assert!(!ev_namesake.self_echo);
+        let payload: Value = serde_json::from_str(&ev1.payload).unwrap();
+        assert_eq!(payload["key"], "DE-1569");
+        assert_eq!(payload["summary"], "Fix pipeline");
+        assert_eq!(payload["queue"], "DE");
+        assert_eq!(payload["status"], "In Progress");
+        assert_eq!(payload["author"], "Bob");
+        assert_eq!(payload["comment_id"], "9001");
+        assert_eq!(payload["comment_text"], "@egor please check");
+        assert_eq!(payload["url"], "https://tracker.yandex.ru/DE-1569");
+
+        // Status change includes both status_key and updated_at in event_id.
+        let status_notice = Notice {
+            kind: Kind::Status,
+            status_key: "testing".into(),
+            ..notice.clone()
+        };
+        let status_ev = build_trigger_event(&status_notice, None, Some(&me));
+        assert_eq!(status_ev.trigger_id, "board-update");
+        assert_eq!(
+            status_ev.event_id,
+            "board-update:DE-1569:testing:2026-10-14T10:00:00.000+0300"
+        );
+        assert_eq!(
+            status_ev.created_at_unix,
+            Some(time::parse_iso("2026-10-14T10:00:00.000+0300").unwrap() as u64)
+        );
     }
 }

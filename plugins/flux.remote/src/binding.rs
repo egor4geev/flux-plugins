@@ -343,6 +343,7 @@ pub fn unbind(bot: &mut Bot, host: &mut dyn Host) {
         ..Default::default()
     };
     general::forget(bot);
+    crate::flows::forget(bot);
     // The old chat's new chats, drafts and buttons go with it (their timers then find nothing).
     bot.newchat = Default::default();
     bot.conversation = Default::default();

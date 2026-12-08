@@ -207,6 +207,11 @@ impl Window {
                         }
                     }
                 }
+                // Edit on a service-routed `send_message` card (API 0.8).
+                Some(Note::ClaudeDraft(card)) => {
+                    self.tabs.claude_draft(&card);
+                    self.tabs_go();
+                }
                 // Reply with {agent}: the new session, its field taking the keyboard.
                 Some(Note::Session(reply)) => {
                     let session = agent::session()

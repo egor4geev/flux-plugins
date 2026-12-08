@@ -38,8 +38,9 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use flux_plugin_api::automation::{EventSource, TriggerEvent, TriggerSubscription, is_subscribed};
 use flux_plugin_api::system::{self, LocalTime};
-use flux_plugin_api::tools::Confirmation;
+use flux_plugin_api::tools::{self, Confirmation, ToolOutput};
 use flux_plugin_api::{log, service};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -97,6 +98,16 @@ impl Answer {
             text: text.to_string(),
             error: true,
             ..Answer::default()
+        }
+    }
+
+    pub fn into_output(self) -> ToolOutput {
+        ToolOutput {
+            text: self.text,
+            error: self.error,
+            summary: self.summary,
+            detail: self.detail,
+            excerpt: self.excerpt,
         }
     }
 }
@@ -304,22 +315,74 @@ pub struct Sending {
     pub pending: Option<i64>,
 }
 
+/// A reaction an agent proposes (`add_reaction`): confirmation card, then TDLib `addMessageReaction`.
+#[derive(Debug, Clone)]
+pub struct Reacting {
+    pub chat: ChatKey,
+    pub title: String,
+    pub account: Option<String>,
+    pub message_id: i64,
+    pub emoji: String,
+    pub sent: bool,
+}
+
+impl Reacting {
+    pub fn confirmation(&self, words: &dyn Words) -> Confirmation {
+        let mut card = Confirmation::new(
+            &words.trf("Reaction in «{0}»", &[&self.title]),
+            &self.emoji,
+            &words.tr("Add"),
+            &words.tr("Cancel"),
+        );
+        if let Some(account) = &self.account {
+            card = card.subtitle(account);
+        }
+        card
+    }
+
+    pub fn declined(&self, words: &dyn Words) -> Answer {
+        Answer {
+            text: "The user chose not to add the reaction.".into(),
+            error: false,
+            summary: Some(words.trf("Reaction in «{0}» — not added", &[&self.title])),
+            detail: None,
+            excerpt: Some(self.emoji.clone()),
+        }
+    }
+}
+
 /// A call in progress.
 #[derive(Debug)]
 pub enum Job {
     Read { chat: ChatKey, reading: Reading },
     Search(Searching),
     Send(Sending),
+    React(Reacting),
 }
 
-/// Send on a card: what the feed sends (the chat, the text, the message answered), or the
-/// call's end — the window to tell, the error.
-pub type Confirmed = Result<(ChatKey, String, Option<String>), (u64, Answer)>;
+/// Confirmed write action from a confirmation card: send a message or add a reaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfirmedAction {
+    Send {
+        chat: ChatKey,
+        text: String,
+        reply_to: Option<String>,
+    },
+    React {
+        chat: ChatKey,
+        message_id: i64,
+        emoji: String,
+    },
+}
 
-/// A call in progress, with the window that answers it.
+/// Send/react on a card: what to execute, or the call's end — the target window (`None` = direct
+/// service tool call) and the error.
+pub type Confirmed = Result<ConfirmedAction, (Option<u64>, Answer)>;
+
+/// A call in progress, with the window that answers it (`None` = handled directly by Service on API 0.8).
 #[derive(Debug)]
 pub struct Call {
-    pub window: u64,
+    pub window: Option<u64>,
     pub job: Job,
 }
 
@@ -1202,12 +1265,13 @@ pub const ITEM: &str = "Available to agents";
 
 impl Tools {
     /// A call: the access at this moment, then the store's answer (`chats`) or TDLib's requests.
+    /// `window == None` means the call arrived directly at the API 0.8 service instance.
     pub fn call(
         &mut self,
         cx: &mut Cx,
         chats: &Chats,
         names: &HashMap<String, String>,
-        window: u64,
+        window: Option<u64>,
         (call, tool, arguments): (u64, &str, &str),
     ) {
         let words = HostWords;
@@ -1329,29 +1393,65 @@ impl Tools {
                     reply: None,
                 };
                 // The card shows once the message answered is at hand: its quote.
-                match args.reply_to {
-                    Some(id) => cx.td.send(
-                        &key.account,
-                        json!({"@type": "getMessage", "chat_id": key.chat, "message_id": id}),
-                        Asked::Claude(Ask {
-                            call,
-                            chat: key.clone(),
-                        }),
-                    ),
+                let send_ok = match args.reply_to {
+                    Some(id) => {
+                        cx.td.send(
+                            &key.account,
+                            json!({"@type": "getMessage", "chat_id": key.chat, "message_id": id}),
+                            Asked::Claude(Ask {
+                                call,
+                                chat: key.clone(),
+                            }),
+                        );
+                        true
+                    }
                     None => show_card(window, call, &card),
-                }
-                let sending = Sending {
-                    card,
-                    reply_to: args.reply_to,
-                    pending: None,
                 };
-                self.calls.insert(
-                    call,
-                    Call {
-                        window,
-                        job: Job::Send(sending),
-                    },
-                );
+                if send_ok {
+                    let sending = Sending {
+                        card,
+                        reply_to: args.reply_to,
+                        pending: None,
+                    };
+                    self.calls.insert(
+                        call,
+                        Call {
+                            window,
+                            job: Job::Send(sending),
+                        },
+                    );
+                }
+            }
+            "add_reaction" => {
+                let args = match react_args(arguments) {
+                    Ok(args) => args,
+                    Err(err) => return respond(window, call, Answer::error(&err)),
+                };
+                let Some(key) = available(&args.chat) else {
+                    return respond(window, call, Answer::error(&not_available(&item)));
+                };
+                if !cx.td.running() {
+                    return respond(window, call, Answer::error(OFFLINE));
+                }
+                let empty = Store::default();
+                let store = cx.stores.get(&key.account).unwrap_or(&empty);
+                let reacting = Reacting {
+                    title: chat_title(store, key.chat),
+                    account: names.get(&key.account).cloned(),
+                    chat: key,
+                    message_id: args.message_id,
+                    emoji: args.emoji,
+                    sent: false,
+                };
+                if show_confirmation(window, call, &reacting.confirmation(&words)) {
+                    self.calls.insert(
+                        call,
+                        Call {
+                            window,
+                            job: Job::React(reacting),
+                        },
+                    );
+                }
             }
             other => respond(
                 window,
@@ -1463,30 +1563,87 @@ impl Tools {
                 let empty = Store::default();
                 let store = cx.stores.get(&ask.chat.account).unwrap_or(&empty);
                 sending.card.reply = Some(quoted(store, value, &words));
-                show_card(entry.window, ask.call, &sending.card);
+                let window = entry.window;
+                let card = sending.card.clone();
+                if !show_card(window, ask.call, &card) {
+                    self.calls.remove(&ask.call);
+                }
+            }
+            Job::React(reacting) => {
+                let window = entry.window;
+                let answer = reacted_answer(reacting, value, &words);
+                self.calls.remove(&ask.call);
+                respond(window, ask.call, answer);
             }
         }
     }
 
-    /// Send on a `send_message` card: what the feed sends — the chat, the text, the message
-    /// answered —, if Claude may still write there. Turned off meanwhile: nothing goes, the call
-    /// ends with the error for the window that got it (`Err`). None — no such card (cancelled).
+    /// Send or react on a card: what to execute, if agents may still write there. Turned off
+    /// meanwhile: nothing goes, the call ends with the error (`Err`). None — no such card.
     pub fn confirmed(&mut self, chats: &Chats, call: u64, item: &str) -> Option<Confirmed> {
-        let entry = self.calls.get(&call)?;
-        let Job::Send(sending) = &entry.job else {
-            return None;
-        };
-        if !chats.claude_available(&sending.card.chat) {
-            let window = entry.window;
-            self.calls.remove(&call);
-            let text = format!("Nothing was sent. {}", not_available(item));
-            return Some(Err((window, Answer::error(&text))));
+        let entry = self.calls.get_mut(&call)?;
+        match &mut entry.job {
+            Job::Send(sending) => {
+                if !chats.claude_available(&sending.card.chat) {
+                    let window = entry.window;
+                    self.calls.remove(&call);
+                    let text = format!("Nothing was sent. {}", not_available(item));
+                    return Some(Err((window, Answer::error(&text))));
+                }
+                Some(Ok(ConfirmedAction::Send {
+                    chat: sending.card.chat.clone(),
+                    text: sending.card.text.clone(),
+                    reply_to: sending.reply_to.map(|id| id.to_string()),
+                }))
+            }
+            Job::React(reacting) => {
+                if reacting.sent {
+                    return None;
+                }
+                if !chats.claude_available(&reacting.chat) {
+                    let window = entry.window;
+                    self.calls.remove(&call);
+                    let text = format!("Nothing was added. {}", not_available(item));
+                    return Some(Err((window, Answer::error(&text))));
+                }
+                reacting.sent = true;
+                Some(Ok(ConfirmedAction::React {
+                    chat: reacting.chat.clone(),
+                    message_id: reacting.message_id,
+                    emoji: reacting.emoji.clone(),
+                }))
+            }
+            _ => None,
         }
-        Some(Ok((
-            sending.card.chat.clone(),
-            sending.card.text.clone(),
-            sending.reply_to.map(|id| id.to_string()),
-        )))
+    }
+
+    /// Edit or Reject on a direct service-routed confirmation card: returns the answer to send
+    /// and (when `edit` on `send_message`) the `Card` whose draft should open in the chat field.
+    pub fn declined_service(
+        &mut self,
+        call: u64,
+        edit: bool,
+        words: &dyn Words,
+    ) -> Option<(Answer, Option<Card>)> {
+        let entry = self.calls.remove(&call)?;
+        match entry.job {
+            Job::Send(sending) => {
+                let answer = sending.card.declined(edit, words);
+                let draft = edit.then_some(sending.card);
+                Some((answer, draft))
+            }
+            Job::React(reacting) => Some((reacting.declined(words), None)),
+            other => {
+                self.calls.insert(
+                    call,
+                    Call {
+                        window: entry.window,
+                        job: other,
+                    },
+                );
+                None
+            }
+        }
     }
 
     /// TDLib's answer to Claude's message (`sendMessage`, [`crate::feed::Ask::Sent`]): an error
@@ -1573,6 +1730,7 @@ impl Tools {
                 account.is_none_or(|account| match &call.job {
                     Job::Read { chat, .. } => chat.account == account,
                     Job::Send(sending) => sending.card.chat.account == account,
+                    Job::React(reacting) => reacting.chat.account == account,
                     // A search of every chat may wait for the account's answer.
                     Job::Search(searching) => searching
                         .chat
@@ -1623,21 +1781,52 @@ pub fn now() -> Clock {
     }
 }
 
-/// The answer goes to the window that got the call.
-pub fn respond(window: u64, call: u64, answer: Answer) {
-    if let Err(err) = service::send_json_to(window, &Note::Tool { call, answer }) {
-        log::warn(&format!("A tool's answer didn't reach its window: {err}"));
+/// The answer goes to Flux directly (service-routed call) or to the window that got the call.
+pub fn respond(window: Option<u64>, call: u64, answer: Answer) {
+    match window {
+        Some(window) => {
+            if let Err(err) = service::send_json_to(window, &Note::Tool { call, answer }) {
+                log::warn(&format!("A tool's answer didn't reach its window: {err}"));
+            }
+        }
+        None => tools::respond(call, answer.into_output()),
     }
 }
 
-/// A `send_message` card goes to the window that got the call: it shows it.
-fn show_card(window: u64, call: u64, card: &Card) {
-    let note = Note::Card {
-        call,
-        card: card.clone(),
-    };
-    if let Err(err) = service::send_json_to(window, &note) {
-        log::warn(&format!("A card didn't reach its window: {err}"));
+/// A `send_message` card goes to Flux directly (service-routed call) or to the window that got it.
+/// Returns `false` if showing the card failed and the call was already answered with an error.
+fn show_card(window: Option<u64>, call: u64, card: &Card) -> bool {
+    match window {
+        Some(window) => {
+            let note = Note::Card {
+                call,
+                card: card.clone(),
+            };
+            if let Err(err) = service::send_json_to(window, &note) {
+                log::warn(&format!("A card didn't reach its window: {err}"));
+            }
+            true
+        }
+        None => show_confirmation(None, call, &card.confirmation(&HostWords)),
+    }
+}
+
+/// Shows any `Confirmation` directly from the service instance (or fails cleanly for window calls).
+fn show_confirmation(window: Option<u64>, call: u64, card: &Confirmation) -> bool {
+    if window.is_some() {
+        respond(
+            window,
+            call,
+            Answer::error("This tool requires Flux Plugin API 0.8 service routing."),
+        );
+        return false;
+    }
+    match tools::confirm(call, card) {
+        Ok(()) => true,
+        Err(err) => {
+            tools::respond(call, ToolOutput::error(&err));
+            false
+        }
     }
 }
 
@@ -1841,6 +2030,168 @@ pub fn send_args(arguments: &str) -> Result<SendArgs, String> {
         text,
         reply_to,
     })
+}
+
+/// The arguments of `add_reaction`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReactArgs {
+    pub chat: String,
+    pub message_id: i64,
+    pub emoji: String,
+}
+
+/// `add_reaction`'s arguments; the error says what's wrong, for the agent.
+pub fn react_args(arguments: &str) -> Result<ReactArgs, String> {
+    let args: Value = serde_json::from_str(arguments).unwrap_or(Value::Null);
+    let chat = args["chat"].as_str().unwrap_or_default().trim().to_string();
+    if chat.is_empty() {
+        return Err("Give the chat's key (`chat`): the `chats` tool lists them.".into());
+    }
+    let message_id = id_arg(&args["message_id"])
+        .ok_or("`message_id` is a message's id, as the lines show it: [id].")?;
+    let emoji = args["emoji"]
+        .as_str()
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if emoji.is_empty() {
+        return Err("Give the emoji to react with (`emoji`).".into());
+    }
+    if emoji.chars().count() > 16 {
+        return Err("`emoji` must be a single emoji reaction.".into());
+    }
+    Ok(ReactArgs {
+        chat,
+        message_id,
+        emoji,
+    })
+}
+
+/// TDLib's answer to `addMessageReaction`.
+pub fn reacted_answer(reacting: &Reacting, answer: &Value, words: &dyn Words) -> Answer {
+    if answer["@type"] == "error" || answer["@type"].is_null() {
+        let problem = answer["message"].as_str().unwrap_or("no answer");
+        return Answer {
+            text: format!("Telegram couldn't add the reaction: {problem}"),
+            error: true,
+            summary: Some(words.trf("Reaction in «{0}» — not added", &[&reacting.title])),
+            detail: None,
+            excerpt: Some(reacting.emoji.clone()),
+        };
+    }
+    Answer {
+        text: format!(
+            "Added reaction {} to [{}] in «{}».",
+            reacting.emoji, reacting.message_id, reacting.title
+        ),
+        error: false,
+        summary: Some(words.trf("Reaction in «{0}» — added", &[&reacting.title])),
+        detail: None,
+        excerpt: Some(reacting.emoji.clone()),
+    }
+}
+
+// --- Automation triggers (API 0.8, no host: tested natively) ---
+
+/// Returns `true` if `message` mentions the signed-in user (via TDLib's unread mention flag,
+/// `textEntityTypeMentionName`, or `@username` entity).
+pub fn is_mention(store: &Store, my_username: Option<&str>, message: &Value) -> bool {
+    if message["contains_unread_mention"] == true {
+        return true;
+    }
+    let check_formatted = |formatted: &Value| -> bool {
+        let text = formatted["text"].as_str().unwrap_or_default();
+        let units: Vec<u16> = text.encode_utf16().collect();
+        for entity in formatted["entities"].as_array().into_iter().flatten() {
+            match entity["type"]["@type"].as_str().unwrap_or_default() {
+                "textEntityTypeMentionName" => {
+                    if store.me.is_some() && entity["type"]["user_id"].as_i64() == store.me {
+                        return true;
+                    }
+                }
+                "textEntityTypeMention" => {
+                    if let Some(username) = my_username.filter(|u| !u.is_empty())
+                        && let (Some(offset), Some(length)) =
+                            (entity["offset"].as_u64(), entity["length"].as_u64())
+                    {
+                        let start = offset as usize;
+                        let end = start.saturating_add(length as usize);
+                        if end <= units.len() && start < end {
+                            let slice = String::from_utf16_lossy(&units[start..end]);
+                            if slice.trim_start_matches('@').eq_ignore_ascii_case(username) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    };
+    let content = &message["content"];
+    check_formatted(&content["text"]) || check_formatted(&content["caption"])
+}
+
+/// Builds subscribed automation [`TriggerEvent`]s for a newly arrived message in a chat that is
+/// already confirmed to be available to agents (never hidden).
+pub fn message_triggers(
+    store: &Store,
+    key: &ChatKey,
+    my_username: Option<&str>,
+    message: &Value,
+    subs: &[TriggerSubscription],
+) -> Vec<TriggerEvent> {
+    if subs.is_empty() {
+        return Vec::new();
+    }
+    let Some(msg_id) = message["id"].as_i64().filter(|&id| id != 0) else {
+        return Vec::new();
+    };
+    let (text, service) = content_text(store, message);
+    if service {
+        return Vec::new();
+    }
+    let chat_kind = kind_name(store, key.chat);
+    let is_direct = chat_kind == "private chat";
+    let mention = is_mention(store, my_username, message);
+    let self_echo = own(store, message);
+    let title = chat_title(store, key.chat);
+    let sender = author(store, message);
+    let created_at_unix = message["date"].as_u64().filter(|&d| d > 0);
+    let payload = json!({
+        "chat": key.tab(),
+        "chat_title": title,
+        "chat_kind": chat_kind,
+        "message_id": msg_id.to_string(),
+        "sender": sender,
+        "text": text,
+        "is_mention": mention,
+        "is_direct": is_direct,
+    })
+    .to_string();
+
+    let mut out = Vec::new();
+    let candidates = [
+        ("new-message", true),
+        ("mention", mention),
+        ("direct-message", is_direct),
+    ];
+    for (trigger_id, matched) in candidates {
+        if matched && is_subscribed(subs, trigger_id) {
+            out.push(TriggerEvent {
+                trigger_id: trigger_id.to_string(),
+                event_id: format!("{trigger_id}:{}:{msg_id}", key.tab()),
+                source: EventSource::OtherPerson,
+                self_echo,
+                origin_target: Some(key.tab()),
+                label: Some(title.clone()),
+                payload: payload.clone(),
+                created_at_unix,
+            });
+        }
+    }
+    out
 }
 
 /// The message a card answers, quoted over its text (and over the chat's field after Edit).
@@ -2523,7 +2874,7 @@ mod tests {
     #[test]
     fn nothing_goes_once_the_chat_is_turned_off() {
         let sending = || Call {
-            window: 3,
+            window: Some(3),
             job: Job::Send(Sending {
                 card: card(true),
                 reply_to: Some(42),
@@ -2536,18 +2887,18 @@ mod tests {
         let on = Chats::with_list("a1", vec![-5, 101], vec![-5]);
         assert_eq!(
             tools.confirmed(&on, 9, ITEM),
-            Some(Ok((
-                ChatKey::new("a1", -5),
-                "**Yes**, at 3.\nSee you".to_string(),
-                Some("42".to_string())
-            )))
+            Some(Ok(ConfirmedAction::Send {
+                chat: ChatKey::new("a1", -5),
+                text: "**Yes**, at 3.\nSee you".to_string(),
+                reply_to: Some("42".to_string())
+            }))
         );
         // Turned off between the card and Send: nothing goes, Claude hears why, the call ends.
         let off = Chats::with_list("a1", vec![-5, 101], vec![]);
         let Some(Err((window, answer))) = tools.confirmed(&off, 9, ITEM) else {
             panic!("sent to a chat turned off");
         };
-        assert_eq!(window, 3);
+        assert_eq!(window, Some(3));
         assert!(answer.error);
         assert!(
             answer
@@ -2561,6 +2912,152 @@ mod tests {
         assert!(matches!(tools.confirmed(&hidden, 9, ITEM), Some(Err(_))));
         // A call that is gone has no card.
         assert_eq!(tools.confirmed(&on, 9, ITEM), None);
+    }
+
+    #[test]
+    fn react_arguments_and_answers() {
+        let args = react_args(r#"{"chat": " a1:-5 ", "message_id": "[42]", "emoji": " 👍 "}"#)
+            .expect("valid react args");
+        assert_eq!(
+            args,
+            ReactArgs {
+                chat: "a1:-5".into(),
+                message_id: 42,
+                emoji: "👍".into(),
+            }
+        );
+        assert!(react_args(r#"{"chat": "a1:-5", "message_id": 42}"#).is_err());
+        assert!(react_args(r#"{"chat": "a1:-5", "emoji": "👍"}"#).is_err());
+
+        let reacting = Reacting {
+            chat: ChatKey::new("a1", -5),
+            title: "Backend · team".into(),
+            account: None,
+            message_id: 42,
+            emoji: "👍".into(),
+            sent: false,
+        };
+        let conf = reacting.confirmation(&English);
+        assert_eq!(conf.title, "Reaction in «Backend · team»");
+        assert_eq!(conf.text, "👍");
+        assert_eq!(conf.edit, None);
+
+        let ok = reacted_answer(&reacting, &json!({"@type": "ok"}), &English);
+        assert!(!ok.error);
+        assert_eq!(ok.text, "Added reaction 👍 to [42] in «Backend · team».");
+        let err = reacted_answer(
+            &reacting,
+            &json!({"@type": "error", "message": "REACTION_INVALID"}),
+            &English,
+        );
+        assert!(err.error);
+        assert!(err.text.contains("REACTION_INVALID"));
+    }
+
+    #[test]
+    fn triggers_match_subscriptions_mentions_and_dms() {
+        let mut store = store();
+        store.apply(&json!({
+            "@type": "updateNewChat",
+            "chat": {
+                "@type": "chat",
+                "id": 103,
+                "type": {"@type": "chatTypePrivate", "user_id": 103},
+                "title": "Petya Smirnov",
+                "positions": []
+            }
+        }));
+        let sub = |id: &str| TriggerSubscription {
+            trigger_id: id.into(),
+            settings: "{}".into(),
+        };
+
+        // Group message mentioning @egor
+        let mut mention_msg = message(
+            501,
+            103,
+            NOW,
+            json!({
+                "@type": "messageText",
+                "text": {
+                    "@type": "formattedText",
+                    "text": "Hey @egor check PR",
+                    "entities": [{
+                        "offset": 4,
+                        "length": 5,
+                        "type": {"@type": "textEntityTypeMention"}
+                    }]
+                }
+            }),
+        );
+        let group_key = ChatKey::new("a1", -5);
+        let events = message_triggers(
+            &store,
+            &group_key,
+            Some("egor"),
+            &mention_msg,
+            &[sub("mention"), sub("direct-message")],
+        );
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].trigger_id, "mention");
+        assert_eq!(events[0].event_id, "mention:a1:-5:501");
+        assert_eq!(events[0].origin_target.as_deref(), Some("a1:-5"));
+        assert_eq!(events[0].label.as_deref(), Some("Backend · team"));
+        assert_eq!(events[0].created_at_unix, Some(NOW as u64));
+        assert!(!events[0].self_echo);
+        let payload: Value = serde_json::from_str(&events[0].payload).unwrap();
+        assert_eq!(payload["chat"], "a1:-5");
+        assert_eq!(payload["chat_title"], "Backend · team");
+        assert_eq!(payload["chat_kind"], "group");
+        assert_eq!(payload["message_id"], "501");
+        assert_eq!(payload["sender"], "Petya Smirnov");
+        assert_eq!(payload["is_mention"], true);
+        assert_eq!(payload["is_direct"], false);
+
+        // Private DM
+        let mut dm_msg = message(502, 103, NOW, text("Ping"));
+        dm_msg["chat_id"] = json!(103);
+        let dm_key = ChatKey::new("a1", 103);
+        let dm_events = message_triggers(
+            &store,
+            &dm_key,
+            Some("egor"),
+            &dm_msg,
+            &[sub("new-message"), sub("direct-message"), sub("mention")],
+        );
+        assert_eq!(dm_events.len(), 2);
+        assert_eq!(dm_events[0].trigger_id, "new-message");
+        assert_eq!(dm_events[1].trigger_id, "direct-message");
+
+        // Self outgoing message carries self_echo = true
+        mention_msg["is_outgoing"] = json!(true);
+        let self_events = message_triggers(
+            &store,
+            &group_key,
+            Some("egor"),
+            &mention_msg,
+            &[sub("mention")],
+        );
+        assert_eq!(self_events.len(), 1);
+        assert!(self_events[0].self_echo);
+
+        // Service message emits nothing
+        let joined = message(
+            503,
+            101,
+            NOW,
+            json!({"@type": "messageChatAddMembers", "member_user_ids": [101]}),
+        );
+        assert!(
+            message_triggers(
+                &store,
+                &group_key,
+                Some("egor"),
+                &joined,
+                &[sub("new-message")]
+            )
+            .is_empty()
+        );
     }
 
     #[test]
