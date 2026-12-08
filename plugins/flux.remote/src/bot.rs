@@ -32,6 +32,7 @@
 use std::collections::BTreeMap;
 
 use flux_plugin_api::agents::AgentInfo;
+use flux_plugin_api::automation::{ApprovalItem, FlowNotice};
 use flux_plugin_api::remote::{
     AgentRegion, Request, Session, Steps, SystemEvent, SystemState, TextUpdate, TurnSummary,
     UsageLimits,
@@ -46,8 +47,8 @@ use crate::store::Store;
 use crate::telegram::{self, Call, CallbackQuery, Me, Message, TgError, Update};
 use crate::transport::{Incoming, Lane, Module, Purpose, Transport};
 use crate::{
-    awake, binding, commands, conversation, general, handoff, inbox, late, menu, newchat, requests,
-    task, turn,
+    awake, binding, commands, conversation, flows, general, handoff, inbox, late, menu, newchat,
+    requests, task, turn,
 };
 
 /// Agent and system events, as the SDK brings them (`lib.rs` turns `Event`s into these).
@@ -68,6 +69,14 @@ pub enum ClaudeEvent {
     Action(String, String),
     /// Available agents or the default agent changed in Flux.
     AgentsChanged,
+    /// Automations (API 0.8): approval card waiting in Flux Pulse.
+    FlowApproval(ApprovalItem),
+    /// Automations (API 0.8): approval resolved or expired elsewhere.
+    FlowApprovalResolved(String),
+    /// Automations (API 0.8): engine notification / digest ready.
+    FlowNotice(FlowNotice),
+    /// Automations (API 0.8): flow list, kill switch, or digest changed.
+    FlowsChanged,
 }
 
 /// An agent's name from its id when Flux doesn't name it: «claude» → «Claude»; no id — Claude,
@@ -110,6 +119,7 @@ pub struct Bot {
     pub late: late::State,
     pub inbox: inbox::State,
     pub task: task::State,
+    pub flows: flows::State,
 }
 
 impl Bot {
@@ -137,6 +147,7 @@ impl Bot {
             late: Default::default(),
             inbox: Default::default(),
             task: Default::default(),
+            flows: Default::default(),
         }
     }
 
@@ -145,6 +156,9 @@ impl Bot {
         self.agents = host.agents();
         if let Err(err) = host.watch(true) {
             host.log(&format!("Can't watch agent sessions: {err}"));
+        }
+        if let Err(err) = host.watch_flows(true) {
+            host.log(&format!("Can't watch automations: {err}"));
         }
         if let Ok(sessions) = host.sessions() {
             self.sessions = sessions
@@ -331,6 +345,7 @@ impl Bot {
             Kind::Late => late::on_press(self, host, &query, key, &choice),
             Kind::Turn => turn::on_press(self, host, &query, key, &choice),
             Kind::Task => task::on_press(self, host, &query, key, &choice),
+            Kind::Flow => flows::on_press(self, host, &query, key, &choice),
             Kind::Noop => self.answer_press(host, &query, None),
         }
     }
@@ -372,7 +387,9 @@ impl Bot {
     pub fn route(&mut self, host: &mut dyn Host, message: &Message) {
         let thread = message.thread();
         if thread.is_some() && thread == self.store.general {
-            general::on_message(self, host, message);
+            if !flows::on_general_message(self, host, message) {
+                general::on_message(self, host, message);
+            }
         } else if requests::on_user_message(self, host, message) {
             // The words of «Other…» or of the plan's «Keep planning».
         } else if let Some(topic) = thread.and_then(|thread| self.store.topic_by_thread(thread)) {
@@ -405,6 +422,7 @@ impl Bot {
             Module::Turn => turn::on_answer(self, host, &purpose.tag, result),
             Module::Inbox => inbox::on_answer(self, host, &purpose.tag, result),
             Module::Task => task::on_answer(self, host, &purpose.tag, result),
+            Module::Flows => flows::on_answer(self, host, &purpose.tag, result),
         }
     }
 
@@ -474,6 +492,10 @@ impl Bot {
                     handoff::continue_in_telegram(self, host, &session);
                 }
             }
+            ClaudeEvent::FlowApproval(item) => flows::on_approval(self, host, item),
+            ClaudeEvent::FlowApprovalResolved(id) => flows::on_approval_resolved(self, host, &id),
+            ClaudeEvent::FlowNotice(notice) => flows::on_notice(self, host, notice),
+            ClaudeEvent::FlowsChanged => flows::on_flows_changed(self, host),
         }
     }
 

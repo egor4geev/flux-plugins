@@ -4,8 +4,8 @@
 # PKCE); the organization is found by itself (Yandex 360) or entered — Yandex 360 or Yandex Cloud.
 id = "flux.yandex"
 name = "Yandex Tracker"
-version = "0.4.1"
-api = "0.7"
+version = "0.5.0"
+api = "0.8"
 authors = ["Egor Ageev"]
 description = "Yandex Tracker in Flux: the board of tasks, a task with its links, comments and history, your own agent actions on a task — Take to Work moves it, makes its branch, opens its tabs and hands your agent your prompt at once; links to tasks in code, commits and agent chats."
 repository = "https://github.com/egor4geev/flux-plugins"
@@ -127,36 +127,43 @@ name = "my_tasks"
 title = "My Tracker Tasks"
 description = "Lists Yandex Tracker tasks assigned to the signed-in user (using their My Tasks filter by default), along with their login, status, priority, type, sprint, and deadline. Call this first when the user asks about their tasks, what to work on next, or open issues."
 schema = "tools/my_tasks.json"
+foreign-text = true
 
 [[tools]]
 name = "search_tasks"
 title = "Search Tracker Tasks"
 description = "Searches Yandex Tracker issues using Tracker Query Language (for example: \"Queue: DE AND Status: open\", \"Parent: DE-1569\", \"Sprint: current() AND Assignee: me()\") or by an explicit list of task keys. Supports pagination via page and per_page."
 schema = "tools/search_tasks.json"
+foreign-text = true
 
 [[tools]]
 name = "get_task"
 title = "Read Tracker Task"
 description = "Reads a Yandex Tracker task in full by key (e.g. \"DE-1569\"): fields, description, URL, linked issues (parent/subtask/blocks/depends on), recent comments, and available status transitions with their IDs (needed for transition_task). Optionally includes recent changelog entries."
 schema = "tools/get_task.json"
+target-arg = "key"
+foreign-text = true
 
 [[tools]]
 name = "list_boards"
 title = "Tracker Boards"
 description = "Lists all Yandex Tracker agile boards visible to the signed-in user with their IDs, names, favorite marks, and last updated dates. Use the returned board ID or name with get_board."
 schema = "tools/list_boards.json"
+foreign-text = true
 
 [[tools]]
 name = "get_board"
 title = "Read Tracker Board"
 description = "Reads a Yandex Tracker board with its columns, active current sprint (for Scrum boards), other active sprints, and tasks grouped by column. Omit `board` to read the user's currently open or last-used board; set `only_mine: true` to see only the user's own cards."
 schema = "tools/get_board.json"
+foreign-text = true
 
 [[tools]]
 name = "list_queues"
 title = "Tracker Queues"
 description = "Lists Yandex Tracker queues visible to the user (queue key and name), helpful before building Queue: queries in search_tasks or my_tasks."
 schema = "tools/list_queues.json"
+foreign-text = true
 
 [[tools]]
 name = "add_comment"
@@ -164,6 +171,8 @@ title = "Comment on Tracker Task"
 description = "Posts a Markdown comment on a Yandex Tracker task. Depending on the user's Flux settings, the comment may be posted directly or shown on a confirmation card in the chat for the user to approve or decline — the answer says which. Do not retry if declined."
 schema = "tools/add_comment.json"
 write = true
+target-arg = "key"
+foreign-text = false
 
 [[tools]]
 name = "transition_task"
@@ -171,6 +180,27 @@ title = "Change Tracker Task Status"
 description = "Moves a Yandex Tracker task to another status via one of its available transitions (call get_task first to inspect valid transition IDs and target statuses), with an optional Markdown comment. Depending on the user's Flux settings, it may execute directly or show a confirmation card in the chat first — the answer says which. Do not retry if declined."
 schema = "tools/transition_task.json"
 write = true
+target-arg = "key"
+foreign-text = false
+
+# Automations (API 0.8): emitted by the leader window poller (requires an open project window).
+[[triggers]]
+id = "summoned"
+title = "Summoned on a Tracker Task"
+description = "Fires when someone summons you for a reply on a Yandex Tracker task (requires an open project window)."
+source = "other-person"
+
+[[triggers]]
+id = "assigned"
+title = "Assigned a Tracker Task"
+description = "Fires when a Yandex Tracker task is assigned to you (requires an open project window)."
+source = "other-person"
+
+[[triggers]]
+id = "board-update"
+title = "Tracker Task Status Changed"
+description = "Fires when the status of one of your Yandex Tracker tasks changes (requires an open project window)."
+source = "other-person"
 
 # Settings → the plugin: the account first — a line each for who is signed in and the organization,
 # with their buttons (the buttons' `argument` picks the flow: Other Ways, Change Organization).

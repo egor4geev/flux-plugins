@@ -24,6 +24,7 @@ mod binding;
 mod bot;
 mod commands;
 mod conversation;
+mod flows;
 mod general;
 mod handoff;
 mod host;
@@ -115,6 +116,10 @@ fn service_event(bot: &mut Bot, host: &mut SdkHost, event: Event) {
         // (the session, the action's id), as the WIT has it.
         Event::AgentAction((session, action)) => ClaudeEvent::Action(action, session),
         Event::AgentsChanged => ClaudeEvent::AgentsChanged,
+        Event::FlowApproval(item) => ClaudeEvent::FlowApproval(item),
+        Event::FlowApprovalResolved(id) => ClaudeEvent::FlowApprovalResolved(id),
+        Event::FlowNotice(notice) => ClaudeEvent::FlowNotice(notice),
+        Event::FlowsChanged => ClaudeEvent::FlowsChanged,
         _ => return,
     };
     bot.on_claude(host, claude);

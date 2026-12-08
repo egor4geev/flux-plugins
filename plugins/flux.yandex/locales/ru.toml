@@ -435,3 +435,11 @@
 "Change Status" = "Сменить статус"
 "{0} → {1}" = "{0} → {1}"
 "{0}: status change cancelled" = "{0}: смена статуса отменена"
+
+# Automations (API 0.8)
+"Summoned on a Tracker Task" = "Призыв в задаче Трекера"
+"Fires when someone summons you for a reply on a Yandex Tracker task (requires an open project window)." = "Срабатывает, когда вас призывают ответить в задаче Яндекс Трекера (нужно открытое окно проекта)."
+"Assigned a Tracker Task" = "Назначена задача в Трекере"
+"Fires when a Yandex Tracker task is assigned to you (requires an open project window)." = "Срабатывает, когда на вас назначают задачу в Яндекс Трекере (нужно открытое окно проекта)."
+"Tracker Task Status Changed" = "Изменился статус задачи в Трекере"
+"Fires when the status of one of your Yandex Tracker tasks changes (requires an open project window)." = "Срабатывает при смене статуса вашей задачи в Яндекс Трекере (нужно открытое окно проекта)."

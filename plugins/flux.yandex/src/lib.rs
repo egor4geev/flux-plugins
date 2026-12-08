@@ -116,6 +116,9 @@ impl Plugin for Yandex {
             Event::AgentsChanged => {
                 self.tracker.agents_changed(&self.auth);
             }
+            Event::TriggersChanged(subs) => {
+                self.tracker.triggers_changed(subs);
+            }
             Event::Timer(id) if self.tick == Some(id) => {
                 let leading = lead::tick(time::now());
                 self.tracker.tick(leading, &self.auth);

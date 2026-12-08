@@ -38,8 +38,9 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use flux_plugin_api::automation::{EventSource, TriggerEvent, TriggerSubscription, is_subscribed};
 use flux_plugin_api::system::{self, LocalTime};
-use flux_plugin_api::tools::Confirmation;
+use flux_plugin_api::tools::{self, Confirmation, ToolOutput};
 use flux_plugin_api::{log, service};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -97,6 +98,16 @@ impl Answer {
             text: text.to_string(),
             error: true,
             ..Answer::default()
+        }
+    }
+
+    pub fn into_output(self) -> ToolOutput {
+        ToolOutput {
+            text: self.text,
+            error: self.error,
+            summary: self.summary,
+            detail: self.detail,
+            excerpt: self.excerpt,
         }
     }
 }
@@ -304,22 +315,156 @@ pub struct Sending {
     pub pending: Option<i64>,
 }
 
+/// A reaction an agent proposes (`add_reaction`) or takes back (`remove_reaction`, its own only):
+/// confirmation card, then TDLib `addMessageReaction` / `removeMessageReaction`.
+#[derive(Debug, Clone)]
+pub struct Reacting {
+    pub chat: ChatKey,
+    pub title: String,
+    pub account: Option<String>,
+    pub message_id: i64,
+    pub emoji: String,
+    /// `remove_reaction`: the user's own reaction goes.
+    pub remove: bool,
+    pub sent: bool,
+}
+
+impl Reacting {
+    pub fn confirmation(&self, words: &dyn Words) -> Confirmation {
+        let mut card = if self.remove {
+            Confirmation::new(
+                &words.trf("Remove reaction in «{0}»", &[&self.title]),
+                &self.emoji,
+                &words.tr("Remove"),
+                &words.tr("Cancel"),
+            )
+        } else {
+            Confirmation::new(
+                &words.trf("Reaction in «{0}»", &[&self.title]),
+                &self.emoji,
+                &words.tr("Add"),
+                &words.tr("Cancel"),
+            )
+        };
+        if let Some(account) = &self.account {
+            card = card.subtitle(account);
+        }
+        card
+    }
+
+    pub fn declined(&self, words: &dyn Words) -> Answer {
+        let (text, summary) = if self.remove {
+            (
+                "The user chose not to remove the reaction.",
+                words.trf("Reaction in «{0}» — not removed", &[&self.title]),
+            )
+        } else {
+            (
+                "The user chose not to add the reaction.",
+                words.trf("Reaction in «{0}» — not added", &[&self.title]),
+            )
+        };
+        Answer {
+            text: text.into(),
+            error: false,
+            summary: Some(summary),
+            detail: None,
+            excerpt: Some(self.emoji.clone()),
+        }
+    }
+}
+
+/// Messages an agent forwards (`forward_messages`): the card shows their lines (TDLib `getMessages`
+/// first), then `forwardMessages` — as they are, or as new ones (`send_copy`, no «Forwarded from»).
+#[derive(Debug, Clone)]
+pub struct Forwarding {
+    pub from: ChatKey,
+    pub from_title: String,
+    pub chat: ChatKey,
+    pub title: String,
+    pub account: Option<String>,
+    /// In the order Telegram wants them: strictly increasing.
+    pub message_ids: Vec<i64>,
+    pub send_copy: bool,
+    /// The messages' lines for the card, once TDLib gave them.
+    pub lines: Vec<String>,
+    pub sent: bool,
+}
+
+impl Forwarding {
+    pub fn confirmation(&self, words: &dyn Words) -> Confirmation {
+        let text = format!(
+            "{}\n{}",
+            words.trf("From «{0}»:", &[&self.from_title]),
+            self.lines.join("\n")
+        );
+        let mut card = Confirmation::new(
+            &words.trf("Forward to «{0}»", &[&self.title]),
+            &text,
+            &words.tr("Forward"),
+            &words.tr("Cancel"),
+        );
+        if self.send_copy {
+            card = card.hint(&words.tr("As new messages, without «Forwarded from»"));
+        }
+        if let Some(account) = &self.account {
+            card = card.subtitle(account);
+        }
+        card
+    }
+
+    pub fn declined(&self, words: &dyn Words) -> Answer {
+        Answer {
+            text: "The user chose not to forward the messages.".into(),
+            error: false,
+            summary: Some(words.trf("Forwarding to «{0}» — cancelled", &[&self.title])),
+            detail: None,
+            excerpt: None,
+        }
+    }
+}
+
 /// A call in progress.
 #[derive(Debug)]
 pub enum Job {
     Read { chat: ChatKey, reading: Reading },
     Search(Searching),
     Send(Sending),
+    React(Reacting),
+    Forward(Forwarding),
 }
 
-/// Send on a card: what the feed sends (the chat, the text, the message answered), or the
-/// call's end — the window to tell, the error.
-pub type Confirmed = Result<(ChatKey, String, Option<String>), (u64, Answer)>;
+/// Confirmed write action from a confirmation card: send a message or add a reaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfirmedAction {
+    Send {
+        chat: ChatKey,
+        text: String,
+        reply_to: Option<String>,
+    },
+    React {
+        chat: ChatKey,
+        message_id: i64,
+        emoji: String,
+        /// `remove_reaction`: `removeMessageReaction`.
+        remove: bool,
+    },
+    Forward {
+        from: ChatKey,
+        chat: ChatKey,
+        message_ids: Vec<i64>,
+        send_copy: bool,
+    },
+}
 
-/// A call in progress, with the window that answers it.
+/// Send/react on a card: what to execute, or the call's end — the target window (`None` = direct
+/// service tool call) and the error.
+pub type Confirmed = Result<ConfirmedAction, (Option<u64>, Answer)>;
+
+/// A call in progress, with the window that answers it (`None` = handled directly by Service on API 0.8).
 #[derive(Debug)]
 pub struct Call {
-    pub window: u64,
+    pub window: Option<u64>,
     pub job: Job,
 }
 
@@ -1202,12 +1347,13 @@ pub const ITEM: &str = "Available to agents";
 
 impl Tools {
     /// A call: the access at this moment, then the store's answer (`chats`) or TDLib's requests.
+    /// `window == None` means the call arrived directly at the API 0.8 service instance.
     pub fn call(
         &mut self,
         cx: &mut Cx,
         chats: &Chats,
         names: &HashMap<String, String>,
-        window: u64,
+        window: Option<u64>,
         (call, tool, arguments): (u64, &str, &str),
     ) {
         let words = HostWords;
@@ -1329,27 +1475,125 @@ impl Tools {
                     reply: None,
                 };
                 // The card shows once the message answered is at hand: its quote.
-                match args.reply_to {
-                    Some(id) => cx.td.send(
-                        &key.account,
-                        json!({"@type": "getMessage", "chat_id": key.chat, "message_id": id}),
-                        Asked::Claude(Ask {
-                            call,
-                            chat: key.clone(),
-                        }),
-                    ),
+                let send_ok = match args.reply_to {
+                    Some(id) => {
+                        cx.td.send(
+                            &key.account,
+                            json!({"@type": "getMessage", "chat_id": key.chat, "message_id": id}),
+                            Asked::Claude(Ask {
+                                call,
+                                chat: key.clone(),
+                            }),
+                        );
+                        true
+                    }
                     None => show_card(window, call, &card),
-                }
-                let sending = Sending {
-                    card,
-                    reply_to: args.reply_to,
-                    pending: None,
                 };
+                if send_ok {
+                    let sending = Sending {
+                        card,
+                        reply_to: args.reply_to,
+                        pending: None,
+                    };
+                    self.calls.insert(
+                        call,
+                        Call {
+                            window,
+                            job: Job::Send(sending),
+                        },
+                    );
+                }
+            }
+            "add_reaction" | "remove_reaction" => {
+                let args = match react_args(arguments) {
+                    Ok(args) => args,
+                    Err(err) => return respond(window, call, Answer::error(&err)),
+                };
+                let Some(key) = available(&args.chat) else {
+                    return respond(window, call, Answer::error(&not_available(&item)));
+                };
+                if !cx.td.running() {
+                    return respond(window, call, Answer::error(OFFLINE));
+                }
+                let empty = Store::default();
+                let store = cx.stores.get(&key.account).unwrap_or(&empty);
+                let reacting = Reacting {
+                    title: chat_title(store, key.chat),
+                    account: names.get(&key.account).cloned(),
+                    chat: key,
+                    message_id: args.message_id,
+                    emoji: args.emoji,
+                    remove: tool == "remove_reaction",
+                    sent: false,
+                };
+                if show_confirmation(window, call, &reacting.confirmation(&words)) {
+                    self.calls.insert(
+                        call,
+                        Call {
+                            window,
+                            job: Job::React(reacting),
+                        },
+                    );
+                }
+            }
+            "forward_messages" => {
+                let args = match forward_args(arguments) {
+                    Ok(args) => args,
+                    Err(err) => return respond(window, call, Answer::error(&err)),
+                };
+                let (Some(from), Some(key)) = (available(&args.from_chat), available(&args.chat))
+                else {
+                    return respond(window, call, Answer::error(&not_available(&item)));
+                };
+                if from.account != key.account {
+                    return respond(
+                        window,
+                        call,
+                        Answer::error("Both chats must belong to the same Telegram account."),
+                    );
+                }
+                if !cx.td.running() {
+                    return respond(window, call, Answer::error(OFFLINE));
+                }
+                let empty = Store::default();
+                let store = cx.stores.get(&key.account).unwrap_or(&empty);
+                if store
+                    .chats
+                    .get(&from.chat)
+                    .is_some_and(|chat| chat.protected)
+                {
+                    return respond(
+                        window,
+                        call,
+                        Answer::error("This chat doesn't allow forwarding its messages."),
+                    );
+                }
+                let forwarding = Forwarding {
+                    from_title: chat_title(store, from.chat),
+                    title: chat_title(store, key.chat),
+                    account: names.get(&key.account).cloned(),
+                    message_ids: args.message_ids,
+                    send_copy: args.send_copy,
+                    lines: Vec::new(),
+                    sent: false,
+                    from,
+                    chat: key,
+                };
+                // The card shows once the messages are at hand: their lines.
+                cx.td.send(
+                    &forwarding.from.account,
+                    json!({"@type": "getMessages", "chat_id": forwarding.from.chat,
+                        "message_ids": forwarding.message_ids}),
+                    Asked::Claude(Ask {
+                        call,
+                        chat: forwarding.from.clone(),
+                    }),
+                );
                 self.calls.insert(
                     call,
                     Call {
                         window,
-                        job: Job::Send(sending),
+                        job: Job::Forward(forwarding),
                     },
                 );
             }
@@ -1463,30 +1707,143 @@ impl Tools {
                 let empty = Store::default();
                 let store = cx.stores.get(&ask.chat.account).unwrap_or(&empty);
                 sending.card.reply = Some(quoted(store, value, &words));
-                show_card(entry.window, ask.call, &sending.card);
+                let window = entry.window;
+                let card = sending.card.clone();
+                if !show_card(window, ask.call, &card) {
+                    self.calls.remove(&ask.call);
+                }
+            }
+            Job::React(reacting) => {
+                let window = entry.window;
+                let answer = reacted_answer(reacting, value, &words);
+                self.calls.remove(&ask.call);
+                respond(window, ask.call, answer);
+            }
+            // `forwardMessages`' answer: the call ends.
+            Job::Forward(forwarding) if forwarding.sent => {
+                let window = entry.window;
+                let answer = forwarded_answer(forwarding, value, &words);
+                self.calls.remove(&ask.call);
+                respond(window, ask.call, answer);
+            }
+            // `getMessages`' answer: the card with the messages' lines.
+            Job::Forward(forwarding) => {
+                let window = entry.window;
+                let lines = match problem {
+                    Some(problem) => Err(format!(
+                        "Telegram couldn't give the messages to forward: {problem}"
+                    )),
+                    None => {
+                        let empty = Store::default();
+                        let store = cx.stores.get(&forwarding.from.account).unwrap_or(&empty);
+                        forward_lines(store, forwarding, value, &words)
+                    }
+                };
+                match lines {
+                    Ok(lines) => {
+                        forwarding.lines = lines;
+                        let card = forwarding.confirmation(&words);
+                        if !show_confirmation(window, ask.call, &card) {
+                            self.calls.remove(&ask.call);
+                        }
+                    }
+                    Err(text) => {
+                        self.calls.remove(&ask.call);
+                        respond(window, ask.call, Answer::error(&text));
+                    }
+                }
             }
         }
     }
 
-    /// Send on a `send_message` card: what the feed sends — the chat, the text, the message
-    /// answered —, if Claude may still write there. Turned off meanwhile: nothing goes, the call
-    /// ends with the error for the window that got it (`Err`). None — no such card (cancelled).
+    /// Send or react on a card: what to execute, if agents may still write there. Turned off
+    /// meanwhile: nothing goes, the call ends with the error (`Err`). None — no such card.
     pub fn confirmed(&mut self, chats: &Chats, call: u64, item: &str) -> Option<Confirmed> {
-        let entry = self.calls.get(&call)?;
-        let Job::Send(sending) = &entry.job else {
-            return None;
-        };
-        if !chats.claude_available(&sending.card.chat) {
-            let window = entry.window;
-            self.calls.remove(&call);
-            let text = format!("Nothing was sent. {}", not_available(item));
-            return Some(Err((window, Answer::error(&text))));
+        let entry = self.calls.get_mut(&call)?;
+        match &mut entry.job {
+            Job::Send(sending) => {
+                if !chats.claude_available(&sending.card.chat) {
+                    let window = entry.window;
+                    self.calls.remove(&call);
+                    let text = format!("Nothing was sent. {}", not_available(item));
+                    return Some(Err((window, Answer::error(&text))));
+                }
+                Some(Ok(ConfirmedAction::Send {
+                    chat: sending.card.chat.clone(),
+                    text: sending.card.text.clone(),
+                    reply_to: sending.reply_to.map(|id| id.to_string()),
+                }))
+            }
+            Job::React(reacting) => {
+                if reacting.sent {
+                    return None;
+                }
+                if !chats.claude_available(&reacting.chat) {
+                    let window = entry.window;
+                    self.calls.remove(&call);
+                    let text = format!("Nothing was added. {}", not_available(item));
+                    return Some(Err((window, Answer::error(&text))));
+                }
+                reacting.sent = true;
+                Some(Ok(ConfirmedAction::React {
+                    chat: reacting.chat.clone(),
+                    message_id: reacting.message_id,
+                    emoji: reacting.emoji.clone(),
+                    remove: reacting.remove,
+                }))
+            }
+            Job::Forward(forwarding) => {
+                if forwarding.sent || forwarding.lines.is_empty() {
+                    return None;
+                }
+                if !chats.claude_available(&forwarding.from)
+                    || !chats.claude_available(&forwarding.chat)
+                {
+                    let window = entry.window;
+                    self.calls.remove(&call);
+                    let text = format!("Nothing was forwarded. {}", not_available(item));
+                    return Some(Err((window, Answer::error(&text))));
+                }
+                forwarding.sent = true;
+                Some(Ok(ConfirmedAction::Forward {
+                    from: forwarding.from.clone(),
+                    chat: forwarding.chat.clone(),
+                    message_ids: forwarding.message_ids.clone(),
+                    send_copy: forwarding.send_copy,
+                }))
+            }
+            _ => None,
         }
-        Some(Ok((
-            sending.card.chat.clone(),
-            sending.card.text.clone(),
-            sending.reply_to.map(|id| id.to_string()),
-        )))
+    }
+
+    /// Edit or Reject on a direct service-routed confirmation card: returns the answer to send
+    /// and (when `edit` on `send_message`) the `Card` whose draft should open in the chat field.
+    pub fn declined_service(
+        &mut self,
+        call: u64,
+        edit: bool,
+        words: &dyn Words,
+    ) -> Option<(Answer, Option<Card>)> {
+        let entry = self.calls.remove(&call)?;
+        match entry.job {
+            Job::Send(sending) => {
+                let answer = sending.card.declined(edit, words);
+                let draft = edit.then_some(sending.card);
+                Some((answer, draft))
+            }
+            Job::React(reacting) => Some((reacting.declined(words), None)),
+            Job::Forward(forwarding) => Some((forwarding.declined(words), None)),
+            other => {
+                self.calls.insert(
+                    call,
+                    Call {
+                        window: entry.window,
+                        job: other,
+                    },
+                );
+                None
+            }
+        }
     }
 
     /// TDLib's answer to Claude's message (`sendMessage`, [`crate::feed::Ask::Sent`]): an error
@@ -1573,6 +1930,8 @@ impl Tools {
                 account.is_none_or(|account| match &call.job {
                     Job::Read { chat, .. } => chat.account == account,
                     Job::Send(sending) => sending.card.chat.account == account,
+                    Job::React(reacting) => reacting.chat.account == account,
+                    Job::Forward(forwarding) => forwarding.chat.account == account,
                     // A search of every chat may wait for the account's answer.
                     Job::Search(searching) => searching
                         .chat
@@ -1623,21 +1982,52 @@ pub fn now() -> Clock {
     }
 }
 
-/// The answer goes to the window that got the call.
-pub fn respond(window: u64, call: u64, answer: Answer) {
-    if let Err(err) = service::send_json_to(window, &Note::Tool { call, answer }) {
-        log::warn(&format!("A tool's answer didn't reach its window: {err}"));
+/// The answer goes to Flux directly (service-routed call) or to the window that got the call.
+pub fn respond(window: Option<u64>, call: u64, answer: Answer) {
+    match window {
+        Some(window) => {
+            if let Err(err) = service::send_json_to(window, &Note::Tool { call, answer }) {
+                log::warn(&format!("A tool's answer didn't reach its window: {err}"));
+            }
+        }
+        None => tools::respond(call, answer.into_output()),
     }
 }
 
-/// A `send_message` card goes to the window that got the call: it shows it.
-fn show_card(window: u64, call: u64, card: &Card) {
-    let note = Note::Card {
-        call,
-        card: card.clone(),
-    };
-    if let Err(err) = service::send_json_to(window, &note) {
-        log::warn(&format!("A card didn't reach its window: {err}"));
+/// A `send_message` card goes to Flux directly (service-routed call) or to the window that got it.
+/// Returns `false` if showing the card failed and the call was already answered with an error.
+fn show_card(window: Option<u64>, call: u64, card: &Card) -> bool {
+    match window {
+        Some(window) => {
+            let note = Note::Card {
+                call,
+                card: card.clone(),
+            };
+            if let Err(err) = service::send_json_to(window, &note) {
+                log::warn(&format!("A card didn't reach its window: {err}"));
+            }
+            true
+        }
+        None => show_confirmation(None, call, &card.confirmation(&HostWords)),
+    }
+}
+
+/// Shows any `Confirmation` directly from the service instance (or fails cleanly for window calls).
+fn show_confirmation(window: Option<u64>, call: u64, card: &Confirmation) -> bool {
+    if window.is_some() {
+        respond(
+            window,
+            call,
+            Answer::error("This tool requires Flux Plugin API 0.8 service routing."),
+        );
+        return false;
+    }
+    match tools::confirm(call, card) {
+        Ok(()) => true,
+        Err(err) => {
+            tools::respond(call, ToolOutput::error(&err));
+            false
+        }
     }
 }
 
@@ -1841,6 +2231,349 @@ pub fn send_args(arguments: &str) -> Result<SendArgs, String> {
         text,
         reply_to,
     })
+}
+
+/// The arguments of `add_reaction`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReactArgs {
+    pub chat: String,
+    pub message_id: i64,
+    pub emoji: String,
+}
+
+/// `add_reaction`'s arguments; the error says what's wrong, for the agent.
+pub fn react_args(arguments: &str) -> Result<ReactArgs, String> {
+    let args: Value = serde_json::from_str(arguments).unwrap_or(Value::Null);
+    let chat = args["chat"].as_str().unwrap_or_default().trim().to_string();
+    if chat.is_empty() {
+        return Err("Give the chat's key (`chat`): the `chats` tool lists them.".into());
+    }
+    let message_id = id_arg(&args["message_id"])
+        .ok_or("`message_id` is a message's id, as the lines show it: [id].")?;
+    let emoji = args["emoji"]
+        .as_str()
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if emoji.is_empty() {
+        return Err("Give the emoji to react with (`emoji`).".into());
+    }
+    if emoji.chars().count() > 16 {
+        return Err("`emoji` must be a single emoji reaction.".into());
+    }
+    Ok(ReactArgs {
+        chat,
+        message_id,
+        emoji,
+    })
+}
+
+/// TDLib's answer to `addMessageReaction` / `removeMessageReaction`.
+pub fn reacted_answer(reacting: &Reacting, answer: &Value, words: &dyn Words) -> Answer {
+    if answer["@type"] == "error" || answer["@type"].is_null() {
+        let problem = answer["message"].as_str().unwrap_or("no answer");
+        let (text, summary) = if reacting.remove {
+            (
+                format!("Telegram couldn't remove the reaction: {problem}"),
+                words.trf("Reaction in «{0}» — not removed", &[&reacting.title]),
+            )
+        } else {
+            (
+                format!("Telegram couldn't add the reaction: {problem}"),
+                words.trf("Reaction in «{0}» — not added", &[&reacting.title]),
+            )
+        };
+        return Answer {
+            text,
+            error: true,
+            summary: Some(summary),
+            detail: None,
+            excerpt: Some(reacting.emoji.clone()),
+        };
+    }
+    let (text, summary) = if reacting.remove {
+        (
+            format!(
+                "Removed reaction {} from [{}] in «{}».",
+                reacting.emoji, reacting.message_id, reacting.title
+            ),
+            words.trf("Reaction in «{0}» — removed", &[&reacting.title]),
+        )
+    } else {
+        (
+            format!(
+                "Added reaction {} to [{}] in «{}».",
+                reacting.emoji, reacting.message_id, reacting.title
+            ),
+            words.trf("Reaction in «{0}» — added", &[&reacting.title]),
+        )
+    };
+    Answer {
+        text,
+        error: false,
+        summary: Some(summary),
+        detail: None,
+        excerpt: Some(reacting.emoji.clone()),
+    }
+}
+
+/// The arguments of `forward_messages`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ForwardArgs {
+    pub from_chat: String,
+    /// Strictly increasing, as Telegram wants them.
+    pub message_ids: Vec<i64>,
+    pub chat: String,
+    pub send_copy: bool,
+}
+
+/// At most this many messages go in one `forward_messages`.
+pub const FORWARD_MAX: usize = 20;
+
+/// `forward_messages`' arguments; the error says what's wrong, for the agent.
+pub fn forward_args(arguments: &str) -> Result<ForwardArgs, String> {
+    let args: Value = serde_json::from_str(arguments).unwrap_or(Value::Null);
+    let from_chat = args["from_chat"]
+        .as_str()
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if from_chat.is_empty() {
+        return Err(
+            "Give the key of the chat the messages are in (`from_chat`): the `chats` tool lists them."
+                .into(),
+        );
+    }
+    let chat = args["chat"].as_str().unwrap_or_default().trim().to_string();
+    if chat.is_empty() {
+        return Err(
+            "Give the key of the chat to forward to (`chat`): the `chats` tool lists them.".into(),
+        );
+    }
+    let given = match &args["message_ids"] {
+        Value::Array(items) => items.clone(),
+        Value::Null => Vec::new(),
+        single => vec![single.clone()],
+    };
+    let mut message_ids = given
+        .iter()
+        .map(id_arg)
+        .collect::<Option<Vec<i64>>>()
+        .ok_or("`message_ids` are messages' ids, as the lines show them: [id].")?;
+    message_ids.sort_unstable();
+    message_ids.dedup();
+    if message_ids.is_empty() {
+        return Err("Give the messages to forward (`message_ids`).".into());
+    }
+    if message_ids.len() > FORWARD_MAX {
+        return Err(format!(
+            "At most {FORWARD_MAX} messages can be forwarded at once."
+        ));
+    }
+    let send_copy = match &args["send_copy"] {
+        Value::Bool(copy) => *copy,
+        Value::String(copy) => copy.trim().eq_ignore_ascii_case("true"),
+        _ => false,
+    };
+    Ok(ForwardArgs {
+        from_chat,
+        message_ids,
+        chat,
+        send_copy,
+    })
+}
+
+/// The card's lines of the messages to forward (`getMessages`' answer), or why there are none.
+fn forward_lines(
+    store: &Store,
+    forwarding: &Forwarding,
+    answer: &Value,
+    words: &dyn Words,
+) -> Result<Vec<String>, String> {
+    let messages = answer["messages"].as_array().cloned().unwrap_or_default();
+    let missing: Vec<String> = forwarding
+        .message_ids
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| messages.get(*index).is_none_or(Value::is_null))
+        .map(|(_, id)| format!("[{id}]"))
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "No such messages in «{}»: {}. Read the chat again for their ids.",
+            forwarding.from_title,
+            missing.join(", ")
+        ));
+    }
+    Ok(messages
+        .iter()
+        .map(|message| {
+            let line = crate::chats::notice_line(store, forwarding.from.chat, message, words);
+            let mut chars = line.chars();
+            let cut: String = chars.by_ref().take(FORWARD_LINE_MAX).collect();
+            if chars.next().is_some() {
+                format!("{cut}…")
+            } else {
+                cut
+            }
+        })
+        .collect())
+}
+
+/// A forwarded message's line on the card is cut at this many characters.
+const FORWARD_LINE_MAX: usize = 120;
+
+/// TDLib's answer to `forwardMessages`: the messages it took (a `null` — one Telegram refused).
+pub fn forwarded_answer(forwarding: &Forwarding, answer: &Value, words: &dyn Words) -> Answer {
+    if answer["@type"] == "error" || answer["@type"].is_null() {
+        let problem = answer["message"].as_str().unwrap_or("no answer");
+        return Answer {
+            text: format!("Telegram couldn't forward the messages: {problem}"),
+            error: true,
+            summary: Some(words.trf("Forwarding to «{0}» — failed", &[&forwarding.title])),
+            detail: None,
+            excerpt: None,
+        };
+    }
+    let total = forwarding.message_ids.len();
+    let taken = answer["messages"].as_array().map_or(0, |messages| {
+        messages.iter().filter(|m| !m.is_null()).count()
+    });
+    let how = if forwarding.send_copy {
+        " as new messages"
+    } else {
+        ""
+    };
+    if taken == 0 {
+        return Answer {
+            text: "Telegram refused to forward these messages.".into(),
+            error: true,
+            summary: Some(words.trf("Forwarding to «{0}» — failed", &[&forwarding.title])),
+            detail: None,
+            excerpt: None,
+        };
+    }
+    let text = if taken == total {
+        format!(
+            "Forwarded {total} message(s) from «{}» to «{}»{how}.",
+            forwarding.from_title, forwarding.title
+        )
+    } else {
+        format!(
+            "Forwarded {taken} of {total} messages from «{}» to «{}»{how}; Telegram refused the rest.",
+            forwarding.from_title, forwarding.title
+        )
+    };
+    Answer {
+        text,
+        error: false,
+        summary: Some(words.trf("Forwarded to «{0}»", &[&forwarding.title])),
+        detail: None,
+        excerpt: None,
+    }
+}
+
+// --- Automation triggers (API 0.8, no host: tested natively) ---
+
+/// Returns `true` if `message` mentions the signed-in user (via TDLib's unread mention flag,
+/// `textEntityTypeMentionName`, or `@username` entity).
+pub fn is_mention(store: &Store, my_username: Option<&str>, message: &Value) -> bool {
+    if message["contains_unread_mention"] == true {
+        return true;
+    }
+    let check_formatted = |formatted: &Value| -> bool {
+        let text = formatted["text"].as_str().unwrap_or_default();
+        let units: Vec<u16> = text.encode_utf16().collect();
+        for entity in formatted["entities"].as_array().into_iter().flatten() {
+            match entity["type"]["@type"].as_str().unwrap_or_default() {
+                "textEntityTypeMentionName" => {
+                    if store.me.is_some() && entity["type"]["user_id"].as_i64() == store.me {
+                        return true;
+                    }
+                }
+                "textEntityTypeMention" => {
+                    if let Some(username) = my_username.filter(|u| !u.is_empty())
+                        && let (Some(offset), Some(length)) =
+                            (entity["offset"].as_u64(), entity["length"].as_u64())
+                    {
+                        let start = offset as usize;
+                        let end = start.saturating_add(length as usize);
+                        if end <= units.len() && start < end {
+                            let slice = String::from_utf16_lossy(&units[start..end]);
+                            if slice.trim_start_matches('@').eq_ignore_ascii_case(username) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    };
+    let content = &message["content"];
+    check_formatted(&content["text"]) || check_formatted(&content["caption"])
+}
+
+/// Builds subscribed automation [`TriggerEvent`]s for a newly arrived message in a chat that is
+/// already confirmed to be available to agents (never hidden).
+pub fn message_triggers(
+    store: &Store,
+    key: &ChatKey,
+    my_username: Option<&str>,
+    message: &Value,
+    subs: &[TriggerSubscription],
+) -> Vec<TriggerEvent> {
+    if subs.is_empty() {
+        return Vec::new();
+    }
+    let Some(msg_id) = message["id"].as_i64().filter(|&id| id != 0) else {
+        return Vec::new();
+    };
+    let (text, service) = content_text(store, message);
+    if service {
+        return Vec::new();
+    }
+    let chat_kind = kind_name(store, key.chat);
+    let is_direct = chat_kind == "private chat";
+    let mention = is_mention(store, my_username, message);
+    let self_echo = own(store, message);
+    let title = chat_title(store, key.chat);
+    let sender = author(store, message);
+    let created_at_unix = message["date"].as_u64().filter(|&d| d > 0);
+    let payload = json!({
+        "chat": key.tab(),
+        "chat_title": title,
+        "chat_kind": chat_kind,
+        "message_id": msg_id.to_string(),
+        "sender": sender,
+        "text": text,
+        "is_mention": mention,
+        "is_direct": is_direct,
+    })
+    .to_string();
+
+    let mut out = Vec::new();
+    let candidates = [
+        ("new-message", true),
+        ("mention", mention),
+        ("direct-message", is_direct),
+    ];
+    for (trigger_id, matched) in candidates {
+        if matched && is_subscribed(subs, trigger_id) {
+            out.push(TriggerEvent {
+                trigger_id: trigger_id.to_string(),
+                event_id: format!("{trigger_id}:{}:{msg_id}", key.tab()),
+                source: EventSource::OtherPerson,
+                self_echo,
+                origin_target: Some(key.tab()),
+                label: Some(title.clone()),
+                payload: payload.clone(),
+                created_at_unix,
+            });
+        }
+    }
+    out
 }
 
 /// The message a card answers, quoted over its text (and over the chat's field after Edit).
@@ -2523,7 +3256,7 @@ mod tests {
     #[test]
     fn nothing_goes_once_the_chat_is_turned_off() {
         let sending = || Call {
-            window: 3,
+            window: Some(3),
             job: Job::Send(Sending {
                 card: card(true),
                 reply_to: Some(42),
@@ -2536,18 +3269,18 @@ mod tests {
         let on = Chats::with_list("a1", vec![-5, 101], vec![-5]);
         assert_eq!(
             tools.confirmed(&on, 9, ITEM),
-            Some(Ok((
-                ChatKey::new("a1", -5),
-                "**Yes**, at 3.\nSee you".to_string(),
-                Some("42".to_string())
-            )))
+            Some(Ok(ConfirmedAction::Send {
+                chat: ChatKey::new("a1", -5),
+                text: "**Yes**, at 3.\nSee you".to_string(),
+                reply_to: Some("42".to_string())
+            }))
         );
         // Turned off between the card and Send: nothing goes, Claude hears why, the call ends.
         let off = Chats::with_list("a1", vec![-5, 101], vec![]);
         let Some(Err((window, answer))) = tools.confirmed(&off, 9, ITEM) else {
             panic!("sent to a chat turned off");
         };
-        assert_eq!(window, 3);
+        assert_eq!(window, Some(3));
         assert!(answer.error);
         assert!(
             answer
@@ -2561,6 +3294,266 @@ mod tests {
         assert!(matches!(tools.confirmed(&hidden, 9, ITEM), Some(Err(_))));
         // A call that is gone has no card.
         assert_eq!(tools.confirmed(&on, 9, ITEM), None);
+    }
+
+    #[test]
+    fn react_arguments_and_answers() {
+        let args = react_args(r#"{"chat": " a1:-5 ", "message_id": "[42]", "emoji": " 👍 "}"#)
+            .expect("valid react args");
+        assert_eq!(
+            args,
+            ReactArgs {
+                chat: "a1:-5".into(),
+                message_id: 42,
+                emoji: "👍".into(),
+            }
+        );
+        assert!(react_args(r#"{"chat": "a1:-5", "message_id": 42}"#).is_err());
+        assert!(react_args(r#"{"chat": "a1:-5", "emoji": "👍"}"#).is_err());
+
+        let reacting = Reacting {
+            chat: ChatKey::new("a1", -5),
+            title: "Backend · team".into(),
+            account: None,
+            message_id: 42,
+            emoji: "👍".into(),
+            remove: false,
+            sent: false,
+        };
+        let conf = reacting.confirmation(&English);
+        assert_eq!(conf.title, "Reaction in «Backend · team»");
+        assert_eq!(conf.text, "👍");
+        assert_eq!(conf.edit, None);
+
+        let ok = reacted_answer(&reacting, &json!({"@type": "ok"}), &English);
+        assert!(!ok.error);
+        assert_eq!(ok.text, "Added reaction 👍 to [42] in «Backend · team».");
+        let err = reacted_answer(
+            &reacting,
+            &json!({"@type": "error", "message": "REACTION_INVALID"}),
+            &English,
+        );
+        assert!(err.error);
+        assert!(err.text.contains("REACTION_INVALID"));
+
+        let removing = Reacting {
+            remove: true,
+            ..reacting
+        };
+        let conf = removing.confirmation(&English);
+        assert_eq!(conf.title, "Remove reaction in «Backend · team»");
+        let ok = reacted_answer(&removing, &json!({"@type": "ok"}), &English);
+        assert_eq!(
+            ok.text,
+            "Removed reaction 👍 from [42] in «Backend · team»."
+        );
+        assert_eq!(
+            removing.declined(&English).text,
+            "The user chose not to remove the reaction."
+        );
+    }
+
+    #[test]
+    fn forward_arguments_cards_and_answers() {
+        let args = forward_args(
+            r#"{"from_chat": " a1:-5 ", "message_ids": ["[44]", 42, "42"], "chat": "a1:7", "send_copy": true}"#,
+        )
+        .expect("valid forward args");
+        assert_eq!(
+            args,
+            ForwardArgs {
+                from_chat: "a1:-5".into(),
+                message_ids: vec![42, 44],
+                chat: "a1:7".into(),
+                send_copy: true,
+            }
+        );
+        let single = forward_args(r#"{"from_chat": "a1:-5", "message_ids": 9, "chat": "a1:7"}"#)
+            .expect("one id");
+        assert_eq!(single.message_ids, vec![9]);
+        assert!(!single.send_copy);
+        assert!(forward_args(r#"{"message_ids": [1], "chat": "a1:7"}"#).is_err());
+        assert!(
+            forward_args(r#"{"from_chat": "a1:-5", "message_ids": [], "chat": "a1:7"}"#).is_err()
+        );
+        assert!(
+            forward_args(r#"{"from_chat": "a1:-5", "message_ids": ["x"], "chat": "a1:7"}"#)
+                .is_err()
+        );
+        let many: Vec<i64> = (1..=21).collect();
+        let too_many =
+            format!(r#"{{"from_chat": "a1:-5", "message_ids": {many:?}, "chat": "a1:7"}}"#);
+        assert!(forward_args(&too_many).is_err());
+
+        let mut forwarding = Forwarding {
+            from: ChatKey::new("a1", -5),
+            from_title: "Backend · team".into(),
+            chat: ChatKey::new("a1", 7),
+            title: "Anna".into(),
+            account: None,
+            message_ids: vec![42, 44],
+            send_copy: true,
+            lines: Vec::new(),
+            sent: false,
+        };
+        let store = Store::default();
+        let missing = forward_lines(
+            &store,
+            &forwarding,
+            &json!({"@type": "messages", "messages": [{"id": 42}, null]}),
+            &English,
+        );
+        assert!(missing.unwrap_err().contains("[44]"));
+        forwarding.lines = vec!["Petya: release on Friday".into(), "Petya: ok".into()];
+        let card = forwarding.confirmation(&English);
+        assert_eq!(card.title, "Forward to «Anna»");
+        assert_eq!(
+            card.text,
+            "From «Backend · team»:\nPetya: release on Friday\nPetya: ok"
+        );
+        assert_eq!(
+            card.hint.as_deref(),
+            Some("As new messages, without «Forwarded from»")
+        );
+
+        let all = forwarded_answer(
+            &forwarding,
+            &json!({"@type": "messages", "messages": [{"id": 1}, {"id": 2}]}),
+            &English,
+        );
+        assert!(!all.error);
+        assert_eq!(
+            all.text,
+            "Forwarded 2 message(s) from «Backend · team» to «Anna» as new messages."
+        );
+        let some = forwarded_answer(
+            &forwarding,
+            &json!({"@type": "messages", "messages": [{"id": 1}, null]}),
+            &English,
+        );
+        assert!(!some.error && some.text.contains("1 of 2"));
+        let none = forwarded_answer(
+            &forwarding,
+            &json!({"@type": "messages", "messages": [null, null]}),
+            &English,
+        );
+        assert!(none.error);
+        let err = forwarded_answer(
+            &forwarding,
+            &json!({"@type": "error", "message": "CHAT_FORWARDS_RESTRICTED"}),
+            &English,
+        );
+        assert!(err.error && err.text.contains("CHAT_FORWARDS_RESTRICTED"));
+        assert_eq!(
+            forwarding.declined(&English).text,
+            "The user chose not to forward the messages."
+        );
+    }
+
+    #[test]
+    fn triggers_match_subscriptions_mentions_and_dms() {
+        let mut store = store();
+        store.apply(&json!({
+            "@type": "updateNewChat",
+            "chat": {
+                "@type": "chat",
+                "id": 103,
+                "type": {"@type": "chatTypePrivate", "user_id": 103},
+                "title": "Petya Smirnov",
+                "positions": []
+            }
+        }));
+        let sub = |id: &str| TriggerSubscription {
+            trigger_id: id.into(),
+            settings: "{}".into(),
+        };
+
+        // Group message mentioning @egor
+        let mut mention_msg = message(
+            501,
+            103,
+            NOW,
+            json!({
+                "@type": "messageText",
+                "text": {
+                    "@type": "formattedText",
+                    "text": "Hey @egor check PR",
+                    "entities": [{
+                        "offset": 4,
+                        "length": 5,
+                        "type": {"@type": "textEntityTypeMention"}
+                    }]
+                }
+            }),
+        );
+        let group_key = ChatKey::new("a1", -5);
+        let events = message_triggers(
+            &store,
+            &group_key,
+            Some("egor"),
+            &mention_msg,
+            &[sub("mention"), sub("direct-message")],
+        );
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].trigger_id, "mention");
+        assert_eq!(events[0].event_id, "mention:a1:-5:501");
+        assert_eq!(events[0].origin_target.as_deref(), Some("a1:-5"));
+        assert_eq!(events[0].label.as_deref(), Some("Backend · team"));
+        assert_eq!(events[0].created_at_unix, Some(NOW as u64));
+        assert!(!events[0].self_echo);
+        let payload: Value = serde_json::from_str(&events[0].payload).unwrap();
+        assert_eq!(payload["chat"], "a1:-5");
+        assert_eq!(payload["chat_title"], "Backend · team");
+        assert_eq!(payload["chat_kind"], "group");
+        assert_eq!(payload["message_id"], "501");
+        assert_eq!(payload["sender"], "Petya Smirnov");
+        assert_eq!(payload["is_mention"], true);
+        assert_eq!(payload["is_direct"], false);
+
+        // Private DM
+        let mut dm_msg = message(502, 103, NOW, text("Ping"));
+        dm_msg["chat_id"] = json!(103);
+        let dm_key = ChatKey::new("a1", 103);
+        let dm_events = message_triggers(
+            &store,
+            &dm_key,
+            Some("egor"),
+            &dm_msg,
+            &[sub("new-message"), sub("direct-message"), sub("mention")],
+        );
+        assert_eq!(dm_events.len(), 2);
+        assert_eq!(dm_events[0].trigger_id, "new-message");
+        assert_eq!(dm_events[1].trigger_id, "direct-message");
+
+        // Self outgoing message carries self_echo = true
+        mention_msg["is_outgoing"] = json!(true);
+        let self_events = message_triggers(
+            &store,
+            &group_key,
+            Some("egor"),
+            &mention_msg,
+            &[sub("mention")],
+        );
+        assert_eq!(self_events.len(), 1);
+        assert!(self_events[0].self_echo);
+
+        // Service message emits nothing
+        let joined = message(
+            503,
+            101,
+            NOW,
+            json!({"@type": "messageChatAddMembers", "member_user_ids": [101]}),
+        );
+        assert!(
+            message_triggers(
+                &store,
+                &group_key,
+                Some("egor"),
+                &joined,
+                &[sub("new-message")]
+            )
+            .is_empty()
+        );
     }
 
     #[test]

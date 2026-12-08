@@ -17,7 +17,9 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
+use flux_plugin_api::automation::{self, TriggerSubscription};
 use flux_plugin_api::process::{self, OutputChannel, ProcessOutput};
+use flux_plugin_api::tools::ConfirmChoice;
 use flux_plugin_api::{Event, host, log, notify, secrets, service, storage, timers, tr, trf};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -304,6 +306,10 @@ pub struct Service {
     filters: HashMap<String, Vec<i64>>,
     /// Claude's tools' calls in progress (part 6).
     tools: crate::claude::Tools,
+    /// Open windows in activation order (most recent last) for draft handoff on service-routed Edit.
+    windows: Vec<u64>,
+    /// Active automation trigger subscriptions (API 0.8): empty means emit nothing.
+    trigger_subs: Vec<TriggerSubscription>,
 }
 
 impl Service {
@@ -330,6 +336,8 @@ impl Service {
             cache_checked: HashMap::new(),
             filters: HashMap::new(),
             tools: crate::claude::Tools::default(),
+            windows: Vec::new(),
+            trigger_subs: Vec::new(),
         }
     }
 
@@ -338,6 +346,7 @@ impl Service {
         self.accounts = storage::get(ACCOUNTS).unwrap_or_default();
         let keys: Vec<String> = self.accounts.iter().map(|a| a.key.clone()).collect();
         self.chats.activate(&keys);
+        self.trigger_subs = automation::subscriptions();
         self.start_helper();
         // Windows that started before the service learn the state now.
         self.publish();
@@ -372,6 +381,30 @@ impl Service {
                 self.flush();
             }
             Event::WindowOpened(window) => self.hello(window),
+            Event::TriggersChanged(subs) => {
+                self.trigger_subs = subs;
+                self.sync_filters();
+            }
+            Event::ToolCalled(call) => {
+                let names = account_names(&self.accounts);
+                let mut cx = Cx {
+                    td: &mut self.td,
+                    stores: &mut self.stores,
+                };
+                self.tools.call(
+                    &mut cx,
+                    &self.chats,
+                    &names,
+                    None,
+                    (call.id, &call.tool, &call.arguments),
+                );
+                self.flush();
+            }
+            Event::ToolCancelled(call) => self.tools.cancel(call),
+            Event::ToolConfirmed((call, choice)) => {
+                self.tool_confirmed(call, choice);
+                self.flush();
+            }
             Event::SettingsChanged => {
                 self.feed.set_media(media_options());
                 self.panels.set_media(&self.feed.media);
@@ -384,6 +417,7 @@ impl Service {
                 self.flush();
             }
             Event::WindowClosed(window) => {
+                self.windows.retain(|&w| w != window);
                 let mut cx = Cx {
                     td: &mut self.td,
                     stores: &mut self.stores,
@@ -394,21 +428,31 @@ impl Service {
                 self.panels.window_closed(window);
                 self.flush();
             }
-            Event::ServiceMessage((Some(window), text)) => match service::parse(&text) {
-                Some(Request::Hello) => self.hello(window),
-                Some(request) => {
-                    self.request(window, request);
-                    self.publish();
-                    self.flush();
+            Event::ServiceMessage((Some(window), text)) => {
+                self.touch_window(window);
+                match service::parse(&text) {
+                    Some(Request::Hello) => self.hello(window),
+                    Some(request) => {
+                        self.request(window, request);
+                        self.publish();
+                        self.flush();
+                    }
+                    None => log::warn(&format!("An unknown message from a window: {text}")),
                 }
-                None => log::warn(&format!("An unknown message from a window: {text}")),
-            },
+            }
             _ => {}
         }
     }
 
+    /// Records `window` as the most recently active window for draft routing.
+    fn touch_window(&mut self, window: u64) {
+        self.windows.retain(|&w| w != window);
+        self.windows.push(window);
+    }
+
     /// A window that has just started (or whose service has): the state, then the lists.
     fn hello(&mut self, window: u64) {
+        self.touch_window(window);
         let _ = service::send_json_to(window, &Note::State(self.snapshot()));
         let mut cx = Cx {
             td: &mut self.td,
@@ -442,6 +486,10 @@ impl Service {
             wanted.extend(self.feed.open(&account.key));
             // A profile on show: its person's status, its muting.
             wanted.extend(self.profiles.chats(&account.key));
+            // Active automation triggers: keep agent-available chats subscribed even with no window open.
+            if !self.trigger_subs.is_empty() {
+                wanted.extend(self.chats.claude_chats(&account.key));
+            }
             wanted.sort_unstable();
             wanted.dedup();
             if self.filters.get(&account.key) == Some(&wanted) {
@@ -714,6 +762,140 @@ impl Service {
         self.tools.send_update(key, value);
         self.profiles.update(&mut cx, key, value, touched);
         self.panels.update(key, touched);
+        if value["@type"] == "updateNewMessage" && !self.trigger_subs.is_empty() {
+            self.emit_message_triggers(key, &value["message"]);
+        }
+    }
+
+    /// Emits subscribed API 0.8 automation triggers for a new message, strictly scoped to chats
+    /// marked "Available to agents" (never hidden).
+    fn emit_message_triggers(&self, account: &str, message: &Value) {
+        let Some(chat_id) = message["chat_id"].as_i64() else {
+            return;
+        };
+        let chat_key = crate::model::ChatKey::new(account, chat_id);
+        if !self.chats.claude_available(&chat_key) {
+            return;
+        }
+        let Some(store) = self.stores.get(account) else {
+            return;
+        };
+        let username = self
+            .accounts
+            .iter()
+            .find(|a| a.key == account)
+            .and_then(|a| a.username.as_deref());
+        let events = crate::claude::message_triggers(
+            store,
+            &chat_key,
+            username,
+            message,
+            &self.trigger_subs,
+        );
+        for event in events {
+            if let Err(err) = automation::emit(&event) {
+                log::warn(&format!("Couldn't emit automation trigger: {err}"));
+            }
+        }
+    }
+
+    /// Executes a confirmed write tool (`send_message`, `add_reaction` / `remove_reaction`,
+    /// `forward_messages`) or handles Edit/Reject
+    /// for service-routed tool calls (API 0.8).
+    fn tool_confirmed(&mut self, call: u64, choice: ConfirmChoice) {
+        match choice {
+            ConfirmChoice::Confirmed => self.execute_confirmed_tool(call),
+            ConfirmChoice::Edit | ConfirmChoice::Rejected => {
+                let edit = choice == ConfirmChoice::Edit;
+                if let Some((answer, draft)) = self.tools.declined_service(call, edit, &HostWords) {
+                    if let Some(card) = draft {
+                        let open_windows = self.feed.windows_for(&card.chat);
+                        let target_window = self
+                            .windows
+                            .iter()
+                            .rev()
+                            .copied()
+                            .find(|w| open_windows.contains(w))
+                            .or_else(|| self.windows.last().copied());
+                        let note = Note::ClaudeDraft(card);
+                        if let Some(window) = target_window {
+                            let _ = service::send_json_to(window, &note);
+                        } else {
+                            let _ = service::broadcast_json(&note);
+                        }
+                    }
+                    crate::claude::respond(None, call, answer);
+                }
+            }
+        }
+    }
+
+    /// Runs the TDLib action behind a confirmed write tool call (both service-routed and window-routed).
+    fn execute_confirmed_tool(&mut self, call: u64) {
+        let item = HostWords.tr(crate::claude::ITEM);
+        match self.tools.confirmed(&self.chats, call, &item) {
+            Some(Ok(crate::claude::ConfirmedAction::Send {
+                chat,
+                text,
+                reply_to,
+            })) => {
+                let mut cx = Cx {
+                    td: &mut self.td,
+                    stores: &mut self.stores,
+                };
+                self.feed.send_claude(&mut cx, &chat, text, reply_to, call);
+            }
+            Some(Ok(crate::claude::ConfirmedAction::React {
+                chat,
+                message_id,
+                emoji,
+                remove,
+            })) => {
+                let account = chat.account.clone();
+                let chat_id = chat.chat;
+                let reaction = json!({"@type": "reactionTypeEmoji", "emoji": emoji});
+                let request = if remove {
+                    json!({
+                        "@type": "removeMessageReaction",
+                        "chat_id": chat_id,
+                        "message_id": message_id,
+                        "reaction_type": reaction
+                    })
+                } else {
+                    json!({
+                        "@type": "addMessageReaction",
+                        "chat_id": chat_id,
+                        "message_id": message_id,
+                        "reaction_type": reaction,
+                        "is_big": false,
+                        "update_recent_reactions": true
+                    })
+                };
+                self.td.send(
+                    &account,
+                    request,
+                    Asked::Claude(crate::claude::Ask { call, chat }),
+                );
+            }
+            Some(Ok(crate::claude::ConfirmedAction::Forward {
+                from,
+                chat,
+                message_ids,
+                send_copy,
+            })) => {
+                let account = chat.account.clone();
+                self.td.send(
+                    &account,
+                    json!({"@type": "forwardMessages", "chat_id": chat.chat,
+                        "from_chat_id": from.chat, "message_ids": message_ids,
+                        "options": {"@type": "messageSendOptions", "disable_notification": false},
+                        "send_copy": send_copy, "remove_caption": false}),
+                    Asked::Claude(crate::claude::Ask { call, chat }),
+                );
+            }
+            Some(Err((window, answer))) => crate::claude::respond(window, call, answer),
+            None => {}
+        }
     }
 
     fn answer(&mut self, client: &str, extra: u64, value: &Value) {
@@ -1221,26 +1403,13 @@ impl Service {
                         &mut cx,
                         &self.chats,
                         &names,
-                        window,
+                        Some(window),
                         (call, &tool, &arguments),
                     );
                 }
                 crate::claude::ClaudeAsk::Cancel { call } => self.tools.cancel(call),
                 // Send on a card: the feed sends it as the field does, if Claude may still write.
-                crate::claude::ClaudeAsk::Confirm { call } => {
-                    let item = HostWords.tr(crate::claude::ITEM);
-                    match self.tools.confirmed(&self.chats, call, &item) {
-                        Some(Ok((key, text, reply_to))) => {
-                            let mut cx = Cx {
-                                td: &mut self.td,
-                                stores: &mut self.stores,
-                            };
-                            self.feed.send_claude(&mut cx, &key, text, reply_to, call);
-                        }
-                        Some(Err((window, answer))) => crate::claude::respond(window, call, answer),
-                        None => {}
-                    }
-                }
+                crate::claude::ClaudeAsk::Confirm { call } => self.execute_confirmed_tool(call),
                 // Reply with Claude: the chat on (its mark shows it), the session's attachment
                 // back to the window.
                 crate::claude::ClaudeAsk::Reply {

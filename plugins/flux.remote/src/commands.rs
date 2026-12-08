@@ -55,6 +55,7 @@ const TITLE_CHARS: usize = 28;
 pub enum Command {
     New,
     Sessions,
+    Flows,
     Context,
     Rename,
     Delete,
@@ -64,9 +65,10 @@ pub enum Command {
 }
 
 /// The «/» menu: (command, what it does — translated).
-const COMMANDS: [(&str, Command, &str); 8] = [
+const COMMANDS: [(&str, Command, &str); 9] = [
     ("new", Command::New, "New agent chat"),
     ("sessions", Command::Sessions, "Sessions in Flux"),
+    ("flows", Command::Flows, "Automations in Flux"),
     ("context", Command::Context, "Context window usage"),
     ("rename", Command::Rename, "Rename the session"),
     ("delete", Command::Delete, "Delete the session"),
@@ -141,12 +143,14 @@ pub fn on_message(bot: &mut Bot, host: &mut dyn Host, message: &Message) -> bool
         return true;
     };
     bot.commands.renaming.remove(&thread);
+    crate::flows::cancel_edit(bot);
     match command {
         Command::New => crate::newchat::start_new_command(bot, host, thread),
         Command::Sessions => {
             let (html, keyboard) = sessions_page(bot, host, 0);
             send(bot, host, thread, &html, Some(&keyboard));
         }
+        Command::Flows => crate::flows::show_status(bot, host, thread),
         Command::Context => context(bot, host, thread, session.as_deref()),
         Command::Rename => match session {
             Some(session) => {
@@ -951,7 +955,8 @@ mod tests {
         assert_eq!(
             names,
             [
-                "new", "sessions", "context", "rename", "delete", "mode", "usage", "settings"
+                "new", "sessions", "flows", "context", "rename", "delete", "mode", "usage",
+                "settings"
             ],
             "no /stop"
         );

@@ -48,7 +48,7 @@ BUILD = ROOT / ".build"
 # The repository the packages are published in (GitHub Releases, a tag per plugin version).
 DEFAULT_REPO = "egor4geev/flux-plugins"
 # The plugin APIs this catalog takes: what Flux runs (a plugin built for an older API keeps working).
-API_VERSIONS = ("0.2", "0.3", "0.4", "0.5", "0.6", "0.7")
+API_VERSIONS = ("0.2", "0.3", "0.4", "0.5", "0.6", "0.7", "0.8")
 INDEX_FORMAT = 1
 
 ID = re.compile(r"^[a-z0-9]+([.-][a-z0-9]+)*$")
@@ -225,6 +225,12 @@ def named_files(manifest: dict) -> list[str]:
     for window in manifest.get("tool-windows", []):
         if window.get("icon"):
             files.append(window["icon"])
+    for tool in manifest.get("tools", []):
+        if tool.get("schema"):
+            files.append(tool["schema"])
+    for trigger in manifest.get("triggers", []):
+        if trigger.get("schema"):
+            files.append(trigger["schema"])
     files.extend(theme["file"] for theme in manifest.get("themes", []))
     files.extend(icons["file"] for icons in manifest.get("icon-themes", []))
     return files
