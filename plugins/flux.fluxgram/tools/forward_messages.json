@@ -1,0 +1,30 @@
+{
+  "type": "object",
+  "properties": {
+    "from_chat": {
+      "type": "string",
+      "description": "The key of the chat the messages are in, as the chats tool lists it: \"<account>:<chat id>\"."
+    },
+    "message_ids": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "maxItems": 20,
+      "description": "The ids of the messages to forward (the [id]s read_chat or search_chat showed), at most 20."
+    },
+    "chat": {
+      "type": "string",
+      "description": "The key of the chat to forward them to, of the same account: \"<account>:<chat id>\"."
+    },
+    "send_copy": {
+      "type": "boolean",
+      "description": "true — send them as new messages, without «Forwarded from»; false (default) — forward as they are."
+    }
+  },
+  "required": [
+    "from_chat",
+    "message_ids",
+    "chat"
+  ]
+}

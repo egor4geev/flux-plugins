@@ -799,7 +799,8 @@ impl Service {
         }
     }
 
-    /// Executes a confirmed write tool (`send_message` / `add_reaction`) or handles Edit/Reject
+    /// Executes a confirmed write tool (`send_message`, `add_reaction` / `remove_reaction`,
+    /// `forward_messages`) or handles Edit/Reject
     /// for service-routed tool calls (API 0.8).
     fn tool_confirmed(&mut self, call: u64, choice: ConfirmChoice) {
         match choice {
@@ -848,19 +849,47 @@ impl Service {
                 chat,
                 message_id,
                 emoji,
+                remove,
             })) => {
                 let account = chat.account.clone();
                 let chat_id = chat.chat;
-                self.td.send(
-                    &account,
+                let reaction = json!({"@type": "reactionTypeEmoji", "emoji": emoji});
+                let request = if remove {
+                    json!({
+                        "@type": "removeMessageReaction",
+                        "chat_id": chat_id,
+                        "message_id": message_id,
+                        "reaction_type": reaction
+                    })
+                } else {
                     json!({
                         "@type": "addMessageReaction",
                         "chat_id": chat_id,
                         "message_id": message_id,
-                        "reaction_type": {"@type": "reactionTypeEmoji", "emoji": emoji},
+                        "reaction_type": reaction,
                         "is_big": false,
                         "update_recent_reactions": true
-                    }),
+                    })
+                };
+                self.td.send(
+                    &account,
+                    request,
+                    Asked::Claude(crate::claude::Ask { call, chat }),
+                );
+            }
+            Some(Ok(crate::claude::ConfirmedAction::Forward {
+                from,
+                chat,
+                message_ids,
+                send_copy,
+            })) => {
+                let account = chat.account.clone();
+                self.td.send(
+                    &account,
+                    json!({"@type": "forwardMessages", "chat_id": chat.chat,
+                        "from_chat_id": from.chat, "message_ids": message_ids,
+                        "options": {"@type": "messageSendOptions", "disable_notification": false},
+                        "send_copy": send_copy, "remove_caption": false}),
                     Asked::Claude(crate::claude::Ask { call, chat }),
                 );
             }

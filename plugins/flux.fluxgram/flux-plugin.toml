@@ -140,6 +140,24 @@ write = true
 target-arg = "chat"
 foreign-text = false
 
+[[tools]]
+name = "remove_reaction"
+title = "Remove a Reaction"
+description = "Removes the user's own emoji reaction from a message in a chat available to agents (chat = its key from the chats tool, message_id = the [id] of the message, emoji = the reaction to take back, such as 👍). Depending on the user's Flux settings, the reaction may be removed directly or shown on a confirmation card."
+schema = "tools/remove_reaction.json"
+write = true
+target-arg = "chat"
+foreign-text = false
+
+[[tools]]
+name = "forward_messages"
+title = "Forward Messages"
+description = "Forwards messages from one chat available to agents to another of the same account (from_chat and chat = their keys from the chats tool, message_ids = the [id]s of the messages, at most 20). With send_copy = true they go as new messages, without «Forwarded from». Depending on the user's Flux settings, they may be forwarded directly or shown on a confirmation card with the messages."
+schema = "tools/forward_messages.json"
+write = true
+target-arg = "chat"
+foreign-text = false
+
 # Automations (API 0.8): triggers emit only for chats marked "Available to agents" (never hidden).
 [[triggers]]
 id = "new-message"

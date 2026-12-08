@@ -315,7 +315,8 @@ pub struct Sending {
     pub pending: Option<i64>,
 }
 
-/// A reaction an agent proposes (`add_reaction`): confirmation card, then TDLib `addMessageReaction`.
+/// A reaction an agent proposes (`add_reaction`) or takes back (`remove_reaction`, its own only):
+/// confirmation card, then TDLib `addMessageReaction` / `removeMessageReaction`.
 #[derive(Debug, Clone)]
 pub struct Reacting {
     pub chat: ChatKey,
@@ -323,17 +324,89 @@ pub struct Reacting {
     pub account: Option<String>,
     pub message_id: i64,
     pub emoji: String,
+    /// `remove_reaction`: the user's own reaction goes.
+    pub remove: bool,
     pub sent: bool,
 }
 
 impl Reacting {
     pub fn confirmation(&self, words: &dyn Words) -> Confirmation {
+        let mut card = if self.remove {
+            Confirmation::new(
+                &words.trf("Remove reaction in «{0}»", &[&self.title]),
+                &self.emoji,
+                &words.tr("Remove"),
+                &words.tr("Cancel"),
+            )
+        } else {
+            Confirmation::new(
+                &words.trf("Reaction in «{0}»", &[&self.title]),
+                &self.emoji,
+                &words.tr("Add"),
+                &words.tr("Cancel"),
+            )
+        };
+        if let Some(account) = &self.account {
+            card = card.subtitle(account);
+        }
+        card
+    }
+
+    pub fn declined(&self, words: &dyn Words) -> Answer {
+        let (text, summary) = if self.remove {
+            (
+                "The user chose not to remove the reaction.",
+                words.trf("Reaction in «{0}» — not removed", &[&self.title]),
+            )
+        } else {
+            (
+                "The user chose not to add the reaction.",
+                words.trf("Reaction in «{0}» — not added", &[&self.title]),
+            )
+        };
+        Answer {
+            text: text.into(),
+            error: false,
+            summary: Some(summary),
+            detail: None,
+            excerpt: Some(self.emoji.clone()),
+        }
+    }
+}
+
+/// Messages an agent forwards (`forward_messages`): the card shows their lines (TDLib `getMessages`
+/// first), then `forwardMessages` — as they are, or as new ones (`send_copy`, no «Forwarded from»).
+#[derive(Debug, Clone)]
+pub struct Forwarding {
+    pub from: ChatKey,
+    pub from_title: String,
+    pub chat: ChatKey,
+    pub title: String,
+    pub account: Option<String>,
+    /// In the order Telegram wants them: strictly increasing.
+    pub message_ids: Vec<i64>,
+    pub send_copy: bool,
+    /// The messages' lines for the card, once TDLib gave them.
+    pub lines: Vec<String>,
+    pub sent: bool,
+}
+
+impl Forwarding {
+    pub fn confirmation(&self, words: &dyn Words) -> Confirmation {
+        let text = format!(
+            "{}\n{}",
+            words.trf("From «{0}»:", &[&self.from_title]),
+            self.lines.join("\n")
+        );
         let mut card = Confirmation::new(
-            &words.trf("Reaction in «{0}»", &[&self.title]),
-            &self.emoji,
-            &words.tr("Add"),
+            &words.trf("Forward to «{0}»", &[&self.title]),
+            &text,
+            &words.tr("Forward"),
             &words.tr("Cancel"),
         );
+        if self.send_copy {
+            card = card.hint(&words.tr("As new messages, without «Forwarded from»"));
+        }
         if let Some(account) = &self.account {
             card = card.subtitle(account);
         }
@@ -342,11 +415,11 @@ impl Reacting {
 
     pub fn declined(&self, words: &dyn Words) -> Answer {
         Answer {
-            text: "The user chose not to add the reaction.".into(),
+            text: "The user chose not to forward the messages.".into(),
             error: false,
-            summary: Some(words.trf("Reaction in «{0}» — not added", &[&self.title])),
+            summary: Some(words.trf("Forwarding to «{0}» — cancelled", &[&self.title])),
             detail: None,
-            excerpt: Some(self.emoji.clone()),
+            excerpt: None,
         }
     }
 }
@@ -358,6 +431,7 @@ pub enum Job {
     Search(Searching),
     Send(Sending),
     React(Reacting),
+    Forward(Forwarding),
 }
 
 /// Confirmed write action from a confirmation card: send a message or add a reaction.
@@ -372,6 +446,14 @@ pub enum ConfirmedAction {
         chat: ChatKey,
         message_id: i64,
         emoji: String,
+        /// `remove_reaction`: `removeMessageReaction`.
+        remove: bool,
+    },
+    Forward {
+        from: ChatKey,
+        chat: ChatKey,
+        message_ids: Vec<i64>,
+        send_copy: bool,
     },
 }
 
@@ -1422,7 +1504,7 @@ impl Tools {
                     );
                 }
             }
-            "add_reaction" => {
+            "add_reaction" | "remove_reaction" => {
                 let args = match react_args(arguments) {
                     Ok(args) => args,
                     Err(err) => return respond(window, call, Answer::error(&err)),
@@ -1441,6 +1523,7 @@ impl Tools {
                     chat: key,
                     message_id: args.message_id,
                     emoji: args.emoji,
+                    remove: tool == "remove_reaction",
                     sent: false,
                 };
                 if show_confirmation(window, call, &reacting.confirmation(&words)) {
@@ -1452,6 +1535,67 @@ impl Tools {
                         },
                     );
                 }
+            }
+            "forward_messages" => {
+                let args = match forward_args(arguments) {
+                    Ok(args) => args,
+                    Err(err) => return respond(window, call, Answer::error(&err)),
+                };
+                let (Some(from), Some(key)) = (available(&args.from_chat), available(&args.chat))
+                else {
+                    return respond(window, call, Answer::error(&not_available(&item)));
+                };
+                if from.account != key.account {
+                    return respond(
+                        window,
+                        call,
+                        Answer::error("Both chats must belong to the same Telegram account."),
+                    );
+                }
+                if !cx.td.running() {
+                    return respond(window, call, Answer::error(OFFLINE));
+                }
+                let empty = Store::default();
+                let store = cx.stores.get(&key.account).unwrap_or(&empty);
+                if store
+                    .chats
+                    .get(&from.chat)
+                    .is_some_and(|chat| chat.protected)
+                {
+                    return respond(
+                        window,
+                        call,
+                        Answer::error("This chat doesn't allow forwarding its messages."),
+                    );
+                }
+                let forwarding = Forwarding {
+                    from_title: chat_title(store, from.chat),
+                    title: chat_title(store, key.chat),
+                    account: names.get(&key.account).cloned(),
+                    message_ids: args.message_ids,
+                    send_copy: args.send_copy,
+                    lines: Vec::new(),
+                    sent: false,
+                    from,
+                    chat: key,
+                };
+                // The card shows once the messages are at hand: their lines.
+                cx.td.send(
+                    &forwarding.from.account,
+                    json!({"@type": "getMessages", "chat_id": forwarding.from.chat,
+                        "message_ids": forwarding.message_ids}),
+                    Asked::Claude(Ask {
+                        call,
+                        chat: forwarding.from.clone(),
+                    }),
+                );
+                self.calls.insert(
+                    call,
+                    Call {
+                        window,
+                        job: Job::Forward(forwarding),
+                    },
+                );
             }
             other => respond(
                 window,
@@ -1575,6 +1719,40 @@ impl Tools {
                 self.calls.remove(&ask.call);
                 respond(window, ask.call, answer);
             }
+            // `forwardMessages`' answer: the call ends.
+            Job::Forward(forwarding) if forwarding.sent => {
+                let window = entry.window;
+                let answer = forwarded_answer(forwarding, value, &words);
+                self.calls.remove(&ask.call);
+                respond(window, ask.call, answer);
+            }
+            // `getMessages`' answer: the card with the messages' lines.
+            Job::Forward(forwarding) => {
+                let window = entry.window;
+                let lines = match problem {
+                    Some(problem) => Err(format!(
+                        "Telegram couldn't give the messages to forward: {problem}"
+                    )),
+                    None => {
+                        let empty = Store::default();
+                        let store = cx.stores.get(&forwarding.from.account).unwrap_or(&empty);
+                        forward_lines(store, forwarding, value, &words)
+                    }
+                };
+                match lines {
+                    Ok(lines) => {
+                        forwarding.lines = lines;
+                        let card = forwarding.confirmation(&words);
+                        if !show_confirmation(window, ask.call, &card) {
+                            self.calls.remove(&ask.call);
+                        }
+                    }
+                    Err(text) => {
+                        self.calls.remove(&ask.call);
+                        respond(window, ask.call, Answer::error(&text));
+                    }
+                }
+            }
         }
     }
 
@@ -1611,6 +1789,27 @@ impl Tools {
                     chat: reacting.chat.clone(),
                     message_id: reacting.message_id,
                     emoji: reacting.emoji.clone(),
+                    remove: reacting.remove,
+                }))
+            }
+            Job::Forward(forwarding) => {
+                if forwarding.sent || forwarding.lines.is_empty() {
+                    return None;
+                }
+                if !chats.claude_available(&forwarding.from)
+                    || !chats.claude_available(&forwarding.chat)
+                {
+                    let window = entry.window;
+                    self.calls.remove(&call);
+                    let text = format!("Nothing was forwarded. {}", not_available(item));
+                    return Some(Err((window, Answer::error(&text))));
+                }
+                forwarding.sent = true;
+                Some(Ok(ConfirmedAction::Forward {
+                    from: forwarding.from.clone(),
+                    chat: forwarding.chat.clone(),
+                    message_ids: forwarding.message_ids.clone(),
+                    send_copy: forwarding.send_copy,
                 }))
             }
             _ => None,
@@ -1633,6 +1832,7 @@ impl Tools {
                 Some((answer, draft))
             }
             Job::React(reacting) => Some((reacting.declined(words), None)),
+            Job::Forward(forwarding) => Some((forwarding.declined(words), None)),
             other => {
                 self.calls.insert(
                     call,
@@ -1731,6 +1931,7 @@ impl Tools {
                     Job::Read { chat, .. } => chat.account == account,
                     Job::Send(sending) => sending.card.chat.account == account,
                     Job::React(reacting) => reacting.chat.account == account,
+                    Job::Forward(forwarding) => forwarding.chat.account == account,
                     // A search of every chat may wait for the account's answer.
                     Job::Search(searching) => searching
                         .chat
@@ -2067,27 +2268,208 @@ pub fn react_args(arguments: &str) -> Result<ReactArgs, String> {
     })
 }
 
-/// TDLib's answer to `addMessageReaction`.
+/// TDLib's answer to `addMessageReaction` / `removeMessageReaction`.
 pub fn reacted_answer(reacting: &Reacting, answer: &Value, words: &dyn Words) -> Answer {
     if answer["@type"] == "error" || answer["@type"].is_null() {
         let problem = answer["message"].as_str().unwrap_or("no answer");
+        let (text, summary) = if reacting.remove {
+            (
+                format!("Telegram couldn't remove the reaction: {problem}"),
+                words.trf("Reaction in «{0}» — not removed", &[&reacting.title]),
+            )
+        } else {
+            (
+                format!("Telegram couldn't add the reaction: {problem}"),
+                words.trf("Reaction in «{0}» — not added", &[&reacting.title]),
+            )
+        };
         return Answer {
-            text: format!("Telegram couldn't add the reaction: {problem}"),
+            text,
             error: true,
-            summary: Some(words.trf("Reaction in «{0}» — not added", &[&reacting.title])),
+            summary: Some(summary),
             detail: None,
             excerpt: Some(reacting.emoji.clone()),
         };
     }
+    let (text, summary) = if reacting.remove {
+        (
+            format!(
+                "Removed reaction {} from [{}] in «{}».",
+                reacting.emoji, reacting.message_id, reacting.title
+            ),
+            words.trf("Reaction in «{0}» — removed", &[&reacting.title]),
+        )
+    } else {
+        (
+            format!(
+                "Added reaction {} to [{}] in «{}».",
+                reacting.emoji, reacting.message_id, reacting.title
+            ),
+            words.trf("Reaction in «{0}» — added", &[&reacting.title]),
+        )
+    };
     Answer {
-        text: format!(
-            "Added reaction {} to [{}] in «{}».",
-            reacting.emoji, reacting.message_id, reacting.title
-        ),
+        text,
         error: false,
-        summary: Some(words.trf("Reaction in «{0}» — added", &[&reacting.title])),
+        summary: Some(summary),
         detail: None,
         excerpt: Some(reacting.emoji.clone()),
+    }
+}
+
+/// The arguments of `forward_messages`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ForwardArgs {
+    pub from_chat: String,
+    /// Strictly increasing, as Telegram wants them.
+    pub message_ids: Vec<i64>,
+    pub chat: String,
+    pub send_copy: bool,
+}
+
+/// At most this many messages go in one `forward_messages`.
+pub const FORWARD_MAX: usize = 20;
+
+/// `forward_messages`' arguments; the error says what's wrong, for the agent.
+pub fn forward_args(arguments: &str) -> Result<ForwardArgs, String> {
+    let args: Value = serde_json::from_str(arguments).unwrap_or(Value::Null);
+    let from_chat = args["from_chat"]
+        .as_str()
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if from_chat.is_empty() {
+        return Err(
+            "Give the key of the chat the messages are in (`from_chat`): the `chats` tool lists them."
+                .into(),
+        );
+    }
+    let chat = args["chat"].as_str().unwrap_or_default().trim().to_string();
+    if chat.is_empty() {
+        return Err(
+            "Give the key of the chat to forward to (`chat`): the `chats` tool lists them.".into(),
+        );
+    }
+    let given = match &args["message_ids"] {
+        Value::Array(items) => items.clone(),
+        Value::Null => Vec::new(),
+        single => vec![single.clone()],
+    };
+    let mut message_ids = given
+        .iter()
+        .map(id_arg)
+        .collect::<Option<Vec<i64>>>()
+        .ok_or("`message_ids` are messages' ids, as the lines show them: [id].")?;
+    message_ids.sort_unstable();
+    message_ids.dedup();
+    if message_ids.is_empty() {
+        return Err("Give the messages to forward (`message_ids`).".into());
+    }
+    if message_ids.len() > FORWARD_MAX {
+        return Err(format!(
+            "At most {FORWARD_MAX} messages can be forwarded at once."
+        ));
+    }
+    let send_copy = match &args["send_copy"] {
+        Value::Bool(copy) => *copy,
+        Value::String(copy) => copy.trim().eq_ignore_ascii_case("true"),
+        _ => false,
+    };
+    Ok(ForwardArgs {
+        from_chat,
+        message_ids,
+        chat,
+        send_copy,
+    })
+}
+
+/// The card's lines of the messages to forward (`getMessages`' answer), or why there are none.
+fn forward_lines(
+    store: &Store,
+    forwarding: &Forwarding,
+    answer: &Value,
+    words: &dyn Words,
+) -> Result<Vec<String>, String> {
+    let messages = answer["messages"].as_array().cloned().unwrap_or_default();
+    let missing: Vec<String> = forwarding
+        .message_ids
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| messages.get(*index).is_none_or(Value::is_null))
+        .map(|(_, id)| format!("[{id}]"))
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "No such messages in «{}»: {}. Read the chat again for their ids.",
+            forwarding.from_title,
+            missing.join(", ")
+        ));
+    }
+    Ok(messages
+        .iter()
+        .map(|message| {
+            let line = crate::chats::notice_line(store, forwarding.from.chat, message, words);
+            let mut chars = line.chars();
+            let cut: String = chars.by_ref().take(FORWARD_LINE_MAX).collect();
+            if chars.next().is_some() {
+                format!("{cut}…")
+            } else {
+                cut
+            }
+        })
+        .collect())
+}
+
+/// A forwarded message's line on the card is cut at this many characters.
+const FORWARD_LINE_MAX: usize = 120;
+
+/// TDLib's answer to `forwardMessages`: the messages it took (a `null` — one Telegram refused).
+pub fn forwarded_answer(forwarding: &Forwarding, answer: &Value, words: &dyn Words) -> Answer {
+    if answer["@type"] == "error" || answer["@type"].is_null() {
+        let problem = answer["message"].as_str().unwrap_or("no answer");
+        return Answer {
+            text: format!("Telegram couldn't forward the messages: {problem}"),
+            error: true,
+            summary: Some(words.trf("Forwarding to «{0}» — failed", &[&forwarding.title])),
+            detail: None,
+            excerpt: None,
+        };
+    }
+    let total = forwarding.message_ids.len();
+    let taken = answer["messages"].as_array().map_or(0, |messages| {
+        messages.iter().filter(|m| !m.is_null()).count()
+    });
+    let how = if forwarding.send_copy {
+        " as new messages"
+    } else {
+        ""
+    };
+    if taken == 0 {
+        return Answer {
+            text: "Telegram refused to forward these messages.".into(),
+            error: true,
+            summary: Some(words.trf("Forwarding to «{0}» — failed", &[&forwarding.title])),
+            detail: None,
+            excerpt: None,
+        };
+    }
+    let text = if taken == total {
+        format!(
+            "Forwarded {total} message(s) from «{}» to «{}»{how}.",
+            forwarding.from_title, forwarding.title
+        )
+    } else {
+        format!(
+            "Forwarded {taken} of {total} messages from «{}» to «{}»{how}; Telegram refused the rest.",
+            forwarding.from_title, forwarding.title
+        )
+    };
+    Answer {
+        text,
+        error: false,
+        summary: Some(words.trf("Forwarded to «{0}»", &[&forwarding.title])),
+        detail: None,
+        excerpt: None,
     }
 }
 
@@ -2935,6 +3317,7 @@ mod tests {
             account: None,
             message_id: 42,
             emoji: "👍".into(),
+            remove: false,
             sent: false,
         };
         let conf = reacting.confirmation(&English);
@@ -2952,6 +3335,119 @@ mod tests {
         );
         assert!(err.error);
         assert!(err.text.contains("REACTION_INVALID"));
+
+        let removing = Reacting {
+            remove: true,
+            ..reacting
+        };
+        let conf = removing.confirmation(&English);
+        assert_eq!(conf.title, "Remove reaction in «Backend · team»");
+        let ok = reacted_answer(&removing, &json!({"@type": "ok"}), &English);
+        assert_eq!(
+            ok.text,
+            "Removed reaction 👍 from [42] in «Backend · team»."
+        );
+        assert_eq!(
+            removing.declined(&English).text,
+            "The user chose not to remove the reaction."
+        );
+    }
+
+    #[test]
+    fn forward_arguments_cards_and_answers() {
+        let args = forward_args(
+            r#"{"from_chat": " a1:-5 ", "message_ids": ["[44]", 42, "42"], "chat": "a1:7", "send_copy": true}"#,
+        )
+        .expect("valid forward args");
+        assert_eq!(
+            args,
+            ForwardArgs {
+                from_chat: "a1:-5".into(),
+                message_ids: vec![42, 44],
+                chat: "a1:7".into(),
+                send_copy: true,
+            }
+        );
+        let single = forward_args(r#"{"from_chat": "a1:-5", "message_ids": 9, "chat": "a1:7"}"#)
+            .expect("one id");
+        assert_eq!(single.message_ids, vec![9]);
+        assert!(!single.send_copy);
+        assert!(forward_args(r#"{"message_ids": [1], "chat": "a1:7"}"#).is_err());
+        assert!(
+            forward_args(r#"{"from_chat": "a1:-5", "message_ids": [], "chat": "a1:7"}"#).is_err()
+        );
+        assert!(
+            forward_args(r#"{"from_chat": "a1:-5", "message_ids": ["x"], "chat": "a1:7"}"#)
+                .is_err()
+        );
+        let many: Vec<i64> = (1..=21).collect();
+        let too_many =
+            format!(r#"{{"from_chat": "a1:-5", "message_ids": {many:?}, "chat": "a1:7"}}"#);
+        assert!(forward_args(&too_many).is_err());
+
+        let mut forwarding = Forwarding {
+            from: ChatKey::new("a1", -5),
+            from_title: "Backend · team".into(),
+            chat: ChatKey::new("a1", 7),
+            title: "Anna".into(),
+            account: None,
+            message_ids: vec![42, 44],
+            send_copy: true,
+            lines: Vec::new(),
+            sent: false,
+        };
+        let store = Store::default();
+        let missing = forward_lines(
+            &store,
+            &forwarding,
+            &json!({"@type": "messages", "messages": [{"id": 42}, null]}),
+            &English,
+        );
+        assert!(missing.unwrap_err().contains("[44]"));
+        forwarding.lines = vec!["Petya: release on Friday".into(), "Petya: ok".into()];
+        let card = forwarding.confirmation(&English);
+        assert_eq!(card.title, "Forward to «Anna»");
+        assert_eq!(
+            card.text,
+            "From «Backend · team»:\nPetya: release on Friday\nPetya: ok"
+        );
+        assert_eq!(
+            card.hint.as_deref(),
+            Some("As new messages, without «Forwarded from»")
+        );
+
+        let all = forwarded_answer(
+            &forwarding,
+            &json!({"@type": "messages", "messages": [{"id": 1}, {"id": 2}]}),
+            &English,
+        );
+        assert!(!all.error);
+        assert_eq!(
+            all.text,
+            "Forwarded 2 message(s) from «Backend · team» to «Anna» as new messages."
+        );
+        let some = forwarded_answer(
+            &forwarding,
+            &json!({"@type": "messages", "messages": [{"id": 1}, null]}),
+            &English,
+        );
+        assert!(!some.error && some.text.contains("1 of 2"));
+        let none = forwarded_answer(
+            &forwarding,
+            &json!({"@type": "messages", "messages": [null, null]}),
+            &English,
+        );
+        assert!(none.error);
+        let err = forwarded_answer(
+            &forwarding,
+            &json!({"@type": "error", "message": "CHAT_FORWARDS_RESTRICTED"}),
+            &English,
+        );
+        assert!(err.error && err.text.contains("CHAT_FORWARDS_RESTRICTED"));
+        assert_eq!(
+            forwarding.declined(&English).text,
+            "The user chose not to forward the messages."
+        );
     }
 
     #[test]
