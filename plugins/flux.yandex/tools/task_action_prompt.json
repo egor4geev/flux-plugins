@@ -1,0 +1,16 @@
+{
+  "type": "object",
+  "properties": {
+    "key": {
+      "type": "string",
+      "description": "Task key in Yandex Tracker (for example, \"DE-1569\")."
+    },
+    "action": {
+      "type": "string",
+      "description": "The name of the user's agent action, as in the Tracker's settings → Agent actions (for example, \"Take to Work\"). Empty — every action with its prompt."
+    }
+  },
+  "required": [
+    "key"
+  ]
+}

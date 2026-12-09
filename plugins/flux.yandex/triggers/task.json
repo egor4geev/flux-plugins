@@ -1,0 +1,37 @@
+{
+  "type": "object",
+  "properties": {
+    "key": {
+      "type": "string",
+      "description": "The task's key, e.g. \"DE-1569\"."
+    },
+    "summary": {
+      "type": "string",
+      "description": "The task's title."
+    },
+    "queue": {
+      "type": "string",
+      "description": "The task's queue."
+    },
+    "status": {
+      "type": "string",
+      "description": "The task's status."
+    },
+    "author": {
+      "type": "string",
+      "description": "Who summoned you, assigned or changed the task."
+    },
+    "comment_id": {
+      "type": "string",
+      "description": "The id of the comment that summoned you (summoned only)."
+    },
+    "comment_text": {
+      "type": "string",
+      "description": "The text of that comment (summoned only)."
+    },
+    "url": {
+      "type": "string",
+      "description": "The task's address in Tracker."
+    }
+  }
+}

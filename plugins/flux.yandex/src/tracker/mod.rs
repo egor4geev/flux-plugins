@@ -26,7 +26,7 @@ pub(crate) mod poll;
 mod source;
 mod sync;
 mod window;
-mod work;
+pub(crate) mod work;
 
 use std::collections::HashMap;
 

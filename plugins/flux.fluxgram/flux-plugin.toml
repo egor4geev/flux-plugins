@@ -5,7 +5,7 @@
 # the windows draw them.
 id = "flux.fluxgram"
 name = "FluxGram"
-version = "0.3.0"
+version = "0.3.1"
 api = "0.8"
 authors = ["Egor Ageev"]
 description = "Unofficial Telegram client: works through the Telegram API. Your chats and groups in Flux — several accounts, only the chats you add."
@@ -164,18 +164,21 @@ id = "new-message"
 title = "New Telegram Message"
 description = "Fires when a new message arrives in a chat marked Available to agents."
 source = "other-person"
+payload-schema = "triggers/message.json"
 
 [[triggers]]
 id = "mention"
 title = "Telegram Mention"
 description = "Fires when someone mentions you in a chat marked Available to agents."
 source = "other-person"
+payload-schema = "triggers/message.json"
 
 [[triggers]]
 id = "direct-message"
 title = "Telegram Direct Message"
 description = "Fires when a private direct message arrives in a chat marked Available to agents."
 source = "other-person"
+payload-schema = "triggers/message.json"
 
 # Settings → FluxGram → Media (part 4): what plays by itself, what downloads by itself, the cache.
 [[commands]]
