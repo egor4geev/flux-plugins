@@ -4,7 +4,7 @@
 # PKCE); the organization is found by itself (Yandex 360) or entered — Yandex 360 or Yandex Cloud.
 id = "flux.yandex"
 name = "Yandex Tracker"
-version = "0.5.0"
+version = "0.6.0"
 api = "0.8"
 authors = ["Egor Ageev"]
 description = "Yandex Tracker in Flux: the board of tasks, a task with its links, comments and history, your own agent actions on a task — Take to Work moves it, makes its branch, opens its tabs and hands your agent your prompt at once; links to tasks in code, commits and agent chats."
@@ -183,24 +183,35 @@ write = true
 target-arg = "key"
 foreign-text = false
 
+[[tools]]
+name = "task_action_prompt"
+title = "Task Action Prompt"
+description = "Fills one of the user's Tracker agent actions (the plugin's settings → Agent actions, e.g. \"Take to Work\") with a task's data — its text, links, comments and branch — and returns the prompt, ready for an agent step of an automation. Without `action`, returns every action with its prompt."
+schema = "tools/task_action_prompt.json"
+target-arg = "key"
+foreign-text = true
+
 # Automations (API 0.8): emitted by the leader window poller (requires an open project window).
 [[triggers]]
 id = "summoned"
 title = "Summoned on a Tracker Task"
 description = "Fires when someone summons you for a reply on a Yandex Tracker task (requires an open project window)."
 source = "other-person"
+payload-schema = "triggers/task.json"
 
 [[triggers]]
 id = "assigned"
 title = "Assigned a Tracker Task"
 description = "Fires when a Yandex Tracker task is assigned to you (requires an open project window)."
 source = "other-person"
+payload-schema = "triggers/task.json"
 
 [[triggers]]
 id = "board-update"
 title = "Tracker Task Status Changed"
 description = "Fires when the status of one of your Yandex Tracker tasks changes (requires an open project window)."
 source = "other-person"
+payload-schema = "triggers/task.json"
 
 # Settings → the plugin: the account first — a line each for who is signed in and the organization,
 # with their buttons (the buttons' `argument` picks the flow: Other Ways, Change Organization).

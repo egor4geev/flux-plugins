@@ -1,0 +1,37 @@
+{
+  "type": "object",
+  "properties": {
+    "chat": {
+      "type": "string",
+      "description": "The chat's key \"<account>:<chat id>\" — the `chat` argument of send_message and read_chat."
+    },
+    "chat_title": {
+      "type": "string",
+      "description": "The chat's name."
+    },
+    "chat_kind": {
+      "type": "string",
+      "description": "\"private chat\", \"group\", \"channel\"…"
+    },
+    "message_id": {
+      "type": "string",
+      "description": "The message's id — the `reply_to` argument of send_message."
+    },
+    "sender": {
+      "type": "string",
+      "description": "Who wrote it."
+    },
+    "text": {
+      "type": "string",
+      "description": "The message's text (media in words)."
+    },
+    "is_mention": {
+      "type": "boolean",
+      "description": "The message mentions you."
+    },
+    "is_direct": {
+      "type": "boolean",
+      "description": "A private chat."
+    }
+  }
+}

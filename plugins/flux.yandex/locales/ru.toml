@@ -421,6 +421,7 @@
 "Tracker Queues" = "Очереди Трекера"
 "Comment on Tracker Task" = "Комментарий к задаче"
 "Change Tracker Task Status" = "Смена статуса задачи"
+"Task Action Prompt" = "Промпт действия задачи"
 "My tasks — {0}" = "Мои задачи — {0}"
 "Found {0} tasks" = "Найдено задач: {0}"
 "Boards — {0}" = "Доски — {0}"

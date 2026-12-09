@@ -102,6 +102,7 @@ impl Tools {
             "list_queues" => self.list_queues(call, auth),
             "add_comment" => self.propose_add_comment(call, auth),
             "transition_task" => self.propose_transition_task(call, auth),
+            "task_action_prompt" => self.task_action_prompt(call, auth),
             other => tools::respond(
                 call.id,
                 ToolOutput::error(&format!("Unknown Yandex Tracker tool: {other}")),
@@ -342,6 +343,80 @@ impl Tools {
             out = out.detail(issue.status_name());
         }
         tools::respond(call.id, out);
+    }
+
+    /// A task's prompt by the user's agent action (the plugin's settings → Agent actions): the
+    /// action's text with the task's data filled in, the way the board hands it to an agent — for
+    /// an automation's agent step. Without an action, every action with its prompt.
+    fn task_action_prompt(&self, call: ToolCall, auth: &Auth) {
+        let args: TaskActionPromptArgs = match call.parse() {
+            Ok(args) => args,
+            Err(err) => return tools::respond(call.id, ToolOutput::error(&err)),
+        };
+        let key = args.key.trim().to_ascii_uppercase();
+        let actions = crate::tracker::actions::actions();
+        let wanted = args
+            .action
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty());
+        let chosen: Vec<&crate::tracker::actions::Action> = match wanted {
+            Some(name) => {
+                let found = actions.iter().find(|action| {
+                    action.name.trim().eq_ignore_ascii_case(name)
+                        || action.title().eq_ignore_ascii_case(name)
+                });
+                let Some(action) = found else {
+                    let names = actions
+                        .iter()
+                        .map(|action| format!("\"{}\"", action.title()))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    return tools::respond(
+                        call.id,
+                        ToolOutput::error(&format!(
+                            "No agent action \"{name}\" in the Tracker's settings. The actions: {names}."
+                        )),
+                    );
+                };
+                vec![action]
+            }
+            None => actions.iter().collect(),
+        };
+        if chosen.is_empty() {
+            return tools::respond(
+                call.id,
+                ToolOutput::error("The Tracker's settings have no agent actions."),
+            );
+        }
+        let issue = match tracker_api::issue(auth, &key) {
+            Ok(issue) => issue,
+            Err(err) => return tools::respond(call.id, ToolOutput::error(&err.message())),
+        };
+        let links = tracker_api::links(auth, &issue.key).unwrap_or_default();
+        let comments = tracker_api::comments(auth, &issue.key).unwrap_or_default();
+        let branch = crate::tracker::work::new_branch_name(&issue);
+        let data = crate::tracker::actions::PromptData {
+            issue: &issue,
+            links: &links,
+            comments: &comments,
+            branch: &branch,
+        };
+        let fill = |action: &crate::tracker::actions::Action| {
+            crate::tracker::actions::fill_prompt(&action.prompt, &data)
+        };
+        let (body, summary) = match (wanted, chosen.as_slice()) {
+            (Some(_), [action]) => (fill(action), format!("{}: {}", issue.key, action.title())),
+            _ => (
+                chosen
+                    .iter()
+                    .map(|action| format!("## {}\n\n{}", action.title(), fill(action)))
+                    .collect::<Vec<_>>()
+                    .join("\n\n"),
+                format!("{} — {}", issue.key, issue.summary),
+            ),
+        };
+        tools::respond(call.id, ToolOutput::text(&body).summary(&summary));
     }
 
     fn list_boards(&self, call: ToolCall, auth: &Auth, favorites: &[String]) {
@@ -591,6 +666,13 @@ struct SearchTasksArgs {
     keys: Option<Vec<String>>,
     page: Option<u32>,
     per_page: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct TaskActionPromptArgs {
+    key: String,
+    #[serde(default)]
+    action: Option<String>,
 }
 
 #[derive(Deserialize)]

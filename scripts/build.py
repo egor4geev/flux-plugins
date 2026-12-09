@@ -229,8 +229,9 @@ def named_files(manifest: dict) -> list[str]:
         if tool.get("schema"):
             files.append(tool["schema"])
     for trigger in manifest.get("triggers", []):
-        if trigger.get("schema"):
-            files.append(trigger["schema"])
+        for key in ("settings-schema", "payload-schema"):
+            if trigger.get(key):
+                files.append(trigger[key])
     files.extend(theme["file"] for theme in manifest.get("themes", []))
     files.extend(icons["file"] for icons in manifest.get("icon-themes", []))
     return files

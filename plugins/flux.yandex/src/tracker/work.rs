@@ -931,7 +931,7 @@ fn context_title(task: &ActiveTask) -> String {
 }
 
 /// The branch a task would get by `branch-template`.
-fn new_branch_name(issue: &Issue) -> String {
+pub(crate) fn new_branch_name(issue: &Issue) -> String {
     let template = settings::text(BRANCH_TEMPLATE).unwrap_or_else(|| "{key}-{summary}".into());
     let kind = issue
         .kind
