@@ -134,7 +134,8 @@ dependencies = [
 
 [[package]]
 name = "flux-plugin-api"
-version = "0.8.0"
+version = "0.8.0-beta.4"
+source = "git+https://github.com/egor4geev/flux?rev=75c961b350fb3e62213847cc13aeccc846796e88#75c961b350fb3e62213847cc13aeccc846796e88"
 dependencies = [
  "serde",
  "serde_json",

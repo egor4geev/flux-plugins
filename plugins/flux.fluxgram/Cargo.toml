@@ -11,9 +11,8 @@ crate-type = ["cdylib"]
 doctest = false
 
 [dependencies]
-# Flux Plugin API 0.9 SDK (local path during 0.9.0 development; pin to the 0.9.0 commit before
-# merging to main).
-flux-plugin-api = { path = "/Users/egorageev/dev/personal/flux-dev/wt/chat-api/crates/flux-plugin-api" }
+# Flux Plugin API 0.9 SDK (pinned to the Flux 0.8.0-beta.4 commit on pre-release).
+flux-plugin-api = { git = "https://github.com/egor4geev/flux", rev = "75c961b350fb3e62213847cc13aeccc846796e88" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Each account's database key: 32 random bytes, base64, in Flux's secrets.
