@@ -1,6 +1,6 @@
 [package]
 name = "flux-fluxgram"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -11,8 +11,9 @@ crate-type = ["cdylib"]
 doctest = false
 
 [dependencies]
-# Flux Plugin API 0.8 SDK (local path during 0.8.0 development; pin to 0.8.0 commit before merging to main).
-flux-plugin-api = { git = "https://github.com/egor4geev/flux", rev = "25c0981c769e8de919a71ce5ad8fd67306fc8e2b" }
+# Flux Plugin API 0.9 SDK (local path during 0.9.0 development; pin to the 0.9.0 commit before
+# merging to main).
+flux-plugin-api = { path = "/Users/egorageev/dev/personal/flux-dev/wt/chat-api/crates/flux-plugin-api" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Each account's database key: 32 random bytes, base64, in Flux's secrets.
@@ -22,6 +23,8 @@ base64 = "0.22"
 # encrypts it (ChaCha20-Poly1305).
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 sha2 = { version = "0.10", default-features = false }
+# A hidden chat's handle for automations (src/hidden.rs): HMAC-SHA256 under the list's secret.
+hmac = "0.12"
 chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
 zeroize = "1"
 

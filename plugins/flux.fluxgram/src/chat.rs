@@ -1118,6 +1118,16 @@ impl Tabs {
             (FEED, UiEvent::KeyboardPressed((message, _))) if self.is_ad(&key, &message) => {
                 self.open_ad(&key, &message, false)
             }
+            // An automation's approval card in a hidden chat (0.4.0): the service answers it.
+            (FEED, UiEvent::KeyboardPressed((message, button)))
+                if crate::automations::approval_of(&message).is_some() =>
+            {
+                ask(&Request::Approval {
+                    key,
+                    message,
+                    button,
+                })
+            }
             // A bot's button (part 5).
             (FEED, UiEvent::KeyboardPressed((message, button))) => {
                 self.bot_pressed(&key, message, &button)

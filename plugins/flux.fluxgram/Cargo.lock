@@ -118,12 +118,13 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
 name = "flux-fluxgram"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "base64",
  "chacha20poly1305",
  "flux-plugin-api",
  "getrandom",
+ "hmac",
  "pbkdf2",
  "serde",
  "serde_json",
@@ -133,8 +134,7 @@ dependencies = [
 
 [[package]]
 name = "flux-plugin-api"
-version = "0.8.0-beta.1"
-source = "git+https://github.com/egor4geev/flux?rev=25c0981c769e8de919a71ce5ad8fd67306fc8e2b#25c0981c769e8de919a71ce5ad8fd67306fc8e2b"
+version = "0.8.0"
 dependencies = [
  "serde",
  "serde_json",

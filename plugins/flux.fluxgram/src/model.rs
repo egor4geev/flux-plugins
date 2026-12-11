@@ -472,6 +472,12 @@ pub enum Request {
     // --- Claude (part 6, `claude.rs`) ---
     /// Available to Claude turned on or off; a tool's call, or its cancel.
     Claude(crate::claude::ClaudeAsk),
+    /// A button of an automation approval's card in a hidden chat (0.4.0): Send, Edit, Decline.
+    Approval {
+        key: ChatKey,
+        message: String,
+        button: String,
+    },
 }
 
 // --- The chats (part 3) ---
