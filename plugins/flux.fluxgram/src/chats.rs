@@ -24,6 +24,10 @@
 //!   helper's filter leaves them out. A window whose search has it gets their rows
 //!   ([`HiddenTold::Unlocked`], [`HiddenTold::Rows`]); while some window has them, the service
 //!   holds the key and the list, and lets their updates through — still without notifications.
+//! - Automations (0.4.0, [`crate::automations`]): from a phrase's entry until the plugin stops the
+//!   service also keeps the hidden list with its handles' secret ([`Chats::retained`], memory
+//!   only) — after the windows hid the chats again too: a flow bound to a hidden chat hears it
+//!   and writes to it by its handle. Nothing of it shows: no rows, counts or notifications.
 //!
 //! What a row or a found chat says is made by pure functions ([`row`], [`found`], [`sort`],
 //! [`notice_line`]) over the [`Store`], tested natively.
@@ -36,6 +40,7 @@ use flux_plugin_api::host::notifications;
 use flux_plugin_api::{log, notify, service, storage};
 use serde_json::{Value, json};
 
+use crate::automations::Target;
 use crate::hidden::{self, HiddenList, Sealed};
 use crate::model::{ChatKey, ChatRow, FoundChat, Note, Request, Words, initials};
 use crate::service::{Asked, Cx, HostWords};
@@ -246,6 +251,12 @@ struct Unlocked {
 
 pub struct Chats {
     lists: HashMap<String, List>,
+    /// The hidden list as the last phrase entered opened it (0.4.0): kept for automations until
+    /// the plugin stops, whether a window shows the chats or not; none — no phrase entered since
+    /// the start (or the list was forgotten). Never stored as it is.
+    retained: Option<HiddenList>,
+    /// It changed since the service last looked ([`Chats::take_retained_changed`]).
+    retained_changed: bool,
     /// A phrase is set: the sealed list is in the storage.
     phrase_set: bool,
     /// The hidden chats, while some window has them open; none — the service knows nothing of
@@ -267,6 +278,8 @@ impl Chats {
     pub fn new() -> Self {
         Chats {
             lists: HashMap::new(),
+            retained: None,
+            retained_changed: false,
             phrase_set: false,
             unlocked: None,
             searches: HashMap::new(),
@@ -346,6 +359,123 @@ impl Chats {
         self.claude_chats(&key.account).contains(&key.chat)
     }
 
+    /// The chat is in the account's list (shown, not hidden): a flow bound to it may hear it and
+    /// use it (0.4.0).
+    pub fn is_listed(&self, key: &ChatKey) -> bool {
+        self.lists
+            .get(&key.account)
+            .is_some_and(|list| list.chats.contains(&key.chat) && !list.missing.contains(&key.chat))
+    }
+
+    /// The handle of a hidden chat kept for automations; none — not hidden, or no phrase entered.
+    pub fn handle(&self, key: &ChatKey) -> Option<String> {
+        self.retained.as_ref()?.handle(&key.account, key.chat)
+    }
+
+    /// The hidden chat behind a handle, among those kept for automations.
+    pub fn resolve(&self, handle: &str) -> Option<ChatKey> {
+        let (account, chat) = self.retained.as_ref()?.resolve(handle)?;
+        Some(ChatKey::new(&account, chat))
+    }
+
+    /// The hidden chats some window shows now (its search has the phrase): where an automation's
+    /// approval card may show (0.4.0).
+    pub fn shown_hidden(&self) -> Vec<ChatKey> {
+        self.unlocked.as_ref().map_or_else(Vec::new, |unlocked| {
+            unlocked
+                .list
+                .accounts
+                .iter()
+                .flat_map(|(account, chats)| chats.iter().map(|chat| ChatKey::new(account, *chat)))
+                .collect()
+        })
+    }
+
+    /// The hidden list kept changed (a phrase entered, a chat hidden or shown, the list
+    /// forgotten): the service follows — the helper's filter, the pickers.
+    pub fn take_retained_changed(&mut self) -> bool {
+        std::mem::take(&mut self.retained_changed)
+    }
+
+    /// The hidden list as it is now, kept for automations until the plugin stops.
+    fn retain(&mut self, list: &HiddenList) {
+        if self.retained.as_ref() != Some(list) {
+            self.retained = Some(list.clone());
+            self.retained_changed = true;
+        }
+    }
+
+    /// A chat left the hidden list without its phrase (added to the list, removed, its account
+    /// signed out): the kept list forgets it too.
+    fn retained_unhide(&mut self, key: &ChatKey) {
+        if let Some(retained) = &mut self.retained
+            && retained.unhide(&key.account, key.chat)
+        {
+            self.retained_changed = true;
+        }
+    }
+
+    /// The pickers' chats (0.4.0): every account's list, then — only while a window shows them —
+    /// the hidden ones by their handles. A chat the store doesn't have yet waits.
+    pub fn targets(
+        &self,
+        stores: &HashMap<String, Store>,
+        names: &HashMap<String, String>,
+        words: &dyn Words,
+    ) -> Vec<Target> {
+        let mut accounts: Vec<&String> = self.lists.keys().collect();
+        accounts.sort_by_key(|account| (names.get(*account).cloned(), (*account).clone()));
+        let mut out = Vec::new();
+        let detail = |store: &Store, account: &str, chat: i64| {
+            let name = names.get(account).map_or(account, String::as_str);
+            Some(crate::automations::detail(
+                crate::claude::kind_name(store, chat),
+                name,
+                words,
+            ))
+        };
+        for account in &accounts {
+            let (Some(list), Some(store)) = (self.lists.get(*account), stores.get(*account)) else {
+                continue;
+            };
+            for &chat in &list.chats {
+                if !store.chats.contains_key(&chat) || list.missing.contains(&chat) {
+                    continue;
+                }
+                out.push(Target {
+                    id: ChatKey::new(account, chat).tab(),
+                    title: title(store, chat, words),
+                    detail: detail(store, account, chat),
+                    open: list.claude.contains(&chat),
+                    private: false,
+                });
+            }
+        }
+        if let Some(unlocked) = &self.unlocked {
+            for account in &accounts {
+                let Some(store) = stores.get(*account) else {
+                    continue;
+                };
+                for &chat in unlocked.list.chats(account) {
+                    let Some(handle) = unlocked.list.handle(account, chat) else {
+                        continue;
+                    };
+                    if !store.chats.contains_key(&chat) {
+                        continue;
+                    }
+                    out.push(Target {
+                        id: handle,
+                        title: title(store, chat, words),
+                        detail: detail(store, account, chat),
+                        open: false,
+                        private: true,
+                    });
+                }
+            }
+        }
+        out
+    }
+
     /// Available to Claude, on or off (part 6): only a chat of the list is turned on — a hidden
     /// one is in none. Kept in the storage; the rows carry it to every window.
     pub fn set_claude(&mut self, key: &ChatKey, on: bool) {
@@ -396,6 +526,44 @@ impl Chats {
                     Asked::Chats(Ask::Hidden(chat)),
                 );
             }
+        } else if let Some(retained) = &self.retained {
+            // The hidden chats kept for automations (0.4.0): TDLib's copy for their kind, title
+            // and senders — the store only, nothing shows.
+            for &chat in retained.chats(account) {
+                cx.td.send(
+                    account,
+                    json!({"@type": "getChat", "chat_id": chat}),
+                    Asked::Chats(Ask::Store),
+                );
+            }
+        }
+    }
+
+    /// The hidden chats kept for automations (0.4.0) the store lacks: TDLib's copy (a phrase
+    /// entered while the windows were locked meanwhile, a chat hidden by its phrase).
+    pub fn fetch_retained(&self, cx: &mut Cx) {
+        let Some(retained) = &self.retained else {
+            return;
+        };
+        for (account, chats) in &retained.accounts {
+            let Some(store) = cx.stores.get(account.as_str()) else {
+                continue;
+            };
+            if !self.lists.get(account).is_some_and(|list| list.ready) {
+                continue;
+            }
+            let missing: Vec<i64> = chats
+                .iter()
+                .copied()
+                .filter(|chat| !store.chats.contains_key(chat))
+                .collect();
+            for chat in missing {
+                cx.td.send(
+                    account,
+                    json!({"@type": "getChat", "chat_id": chat}),
+                    Asked::Chats(Ask::Store),
+                );
+            }
         }
     }
 
@@ -414,6 +582,11 @@ impl Chats {
         {
             unlocked.dirty = true;
             storage::set(HIDDEN, &unlocked.key.seal(&unlocked.list, hidden::random()));
+        }
+        if let Some(retained) = &mut self.retained
+            && retained.forget_account(account)
+        {
+            self.retained_changed = true;
         }
         self.searches.retain(|_, search| search.account != account);
         self.downloading.retain(|(key, _)| key != account);
@@ -548,6 +721,7 @@ impl Chats {
                     unlocked.dirty = true;
                     storage::set(HIDDEN, &unlocked.key.seal(&unlocked.list, hidden::random()));
                 }
+                self.retained_unhide(&key);
                 // The store's copy may be old (the popup's): TDLib's current one, and its updates
                 // from now on (the filter follows at the end of the batch).
                 cx.td.send(
@@ -573,6 +747,7 @@ impl Chats {
                     unlocked.dirty = true;
                     storage::set(HIDDEN, &unlocked.key.seal(&unlocked.list, hidden::random()));
                 }
+                self.retained_unhide(&key);
                 self.leave_folders(&key);
                 self.drop_card(&key);
                 self.dirty_searches(&key.account);
@@ -954,6 +1129,11 @@ fn claude_key(account: &str) -> String {
 
 #[cfg(test)]
 impl Chats {
+    /// The hidden list kept as a phrase's entry keeps it (0.4.0): other modules' tests.
+    pub fn keep_hidden(&mut self, list: HiddenList) {
+        self.retain(&list);
+    }
+
     /// An account's list with the chats available to Claude among them: other modules' tests.
     pub fn with_list(account: &str, chats: Vec<i64>, claude: Vec<i64>) -> Self {
         let mut all = Chats::new();
@@ -1275,6 +1455,10 @@ impl Chats {
             HiddenAsk::SetPhrase { current, phrase } => self.set_phrase(window, current, &phrase),
             HiddenAsk::Forget => {
                 storage::remove(HIDDEN);
+                // Automations bound to the hidden chats hear nothing more of them.
+                if self.retained.take().is_some() {
+                    self.retained_changed = true;
+                }
                 self.lock_all();
                 self.set_phrase_state(false);
             }
@@ -1312,9 +1496,12 @@ impl Chats {
             unlocked.dirty = true;
             return;
         }
-        if self.drop_visible(&mut list) {
+        // A list sealed before 0.4.0 gets its handles' secret now: the phrase's key is at hand.
+        let dropped = self.drop_visible(&mut list);
+        if list.ensure_secret() || dropped {
             storage::set(HIDDEN, &key.seal(&list, hidden::random()));
         }
+        self.retain(&list);
         for (account, chats) in &list.accounts {
             if !self.lists.get(account).is_some_and(|list| list.ready) {
                 continue;
@@ -1406,7 +1593,10 @@ impl Chats {
         };
         self.drop_visible(&mut list);
         list.hide(&key.account, key.chat);
+        list.ensure_secret();
         storage::set(HIDDEN, &seal_key.seal(&list, hidden::random()));
+        // The phrase was at hand (typed, or the window's open list): automations keep the list.
+        self.retain(&list);
         if let Some(unlocked) = &mut self.unlocked {
             unlocked.list = list;
             unlocked.dirty = true;
@@ -1446,6 +1636,9 @@ impl Chats {
         }
         unlocked.dirty = true;
         storage::set(HIDDEN, &unlocked.key.seal(&unlocked.list, hidden::random()));
+        // Shown again: its handle ends.
+        let list = unlocked.list.clone();
+        self.retain(&list);
         self.request(cx, window, Request::AddChat { key: key.clone() });
         let _ = service::broadcast_json(&Note::Hidden(HiddenTold::Unhid { key }));
     }
@@ -1470,6 +1663,8 @@ impl Chats {
         };
         let mut list = list;
         self.drop_visible(&mut list);
+        // The handles' secret goes on with the list: flows bound to a hidden chat keep it.
+        list.ensure_secret();
         let started = Instant::now();
         let key = hidden::new_key(phrase);
         log::info(&format!(
@@ -1477,6 +1672,7 @@ impl Chats {
             started.elapsed().as_millis()
         ));
         storage::set(HIDDEN, &key.seal(&list, hidden::random()));
+        self.retain(&list);
         // The searches that had the old phrase don't have this one.
         self.lock_all();
         self.set_phrase_state(true);
@@ -1688,6 +1884,122 @@ mod tests {
         let chat = message["chat_id"].clone();
         store.apply(&json!({"@type": "updateChatLastMessage", "chat_id": chat,
             "last_message": message}));
+    }
+
+    fn hiding(account: &str, chat: i64) -> HiddenList {
+        let mut list = HiddenList::default();
+        list.hide(account, chat);
+        list.ensure_secret();
+        list
+    }
+
+    #[test]
+    fn hidden_chats_are_kept_for_automations_after_the_phrase() {
+        let mut chats = Chats::with_list("a1", vec![101], vec![]);
+        let key = ChatKey::new("a1", 103);
+        assert_eq!(chats.handle(&key), None, "no phrase entered yet");
+        let list = hiding("a1", 103);
+        chats.retain(&list);
+        assert!(chats.take_retained_changed());
+        assert!(!chats.take_retained_changed());
+        chats.retain(&list);
+        assert!(
+            !chats.take_retained_changed(),
+            "the same list changes nothing"
+        );
+        let handle = chats.handle(&key).expect("kept");
+        assert_eq!(chats.resolve(&handle), Some(key.clone()));
+        // No window shows them (locked): still kept, never shown.
+        assert!(chats.shown_hidden().is_empty());
+        assert!(!chats.is_listed(&key) && !chats.claude_available(&key));
+        // The list's own chats have no handle.
+        assert_eq!(chats.handle(&ChatKey::new("a1", 101)), None);
+        // Added to the list again (without the phrase): its handle ends.
+        chats.retained_unhide(&key);
+        assert!(chats.take_retained_changed());
+        assert_eq!(chats.resolve(&handle), None);
+        assert_eq!(chats.handle(&key), None);
+    }
+
+    #[test]
+    fn pickers_get_the_list_and_hidden_chats_only_while_shown() {
+        let team = -1000000001001;
+        let mut stores = HashMap::from([("a1".to_string(), store())]);
+        let names = HashMap::from([("a1".to_string(), "Work".to_string())]);
+        // 777 is in the list but TDLib hasn't given it yet: it waits.
+        let mut chats = Chats::with_list("a1", vec![team, 101, 777], vec![team]);
+        let list = hiding("a1", 103);
+        chats.retain(&list);
+        let targets = chats.targets(&stores, &names, &English);
+        assert_eq!(
+            targets,
+            vec![
+                Target {
+                    id: format!("a1:{team}"),
+                    title: "Backend · team".into(),
+                    detail: Some("Group · Work".into()),
+                    open: true,
+                    private: false,
+                },
+                Target {
+                    id: "a1:101".into(),
+                    title: "Anna Smirnova".into(),
+                    detail: Some("Private chat · Work".into()),
+                    open: false,
+                    private: false,
+                },
+            ],
+            "kept but not shown: no hidden chat"
+        );
+        // A window shows the hidden chats: they come by their handles.
+        chats.unlocked = Some(Unlocked {
+            key: hidden::Key::derive("correct horse", [0; 16], 1),
+            list: list.clone(),
+            windows: HashSet::from([1]),
+            sent: None,
+            dirty: false,
+        });
+        let targets = chats.targets(&stores, &names, &English);
+        assert_eq!(targets.len(), 3);
+        let hidden = &targets[2];
+        assert_eq!(hidden.id, list.handle("a1", 103).unwrap());
+        assert_eq!(hidden.title, "Petya Smirnov");
+        assert!(hidden.private && !hidden.open);
+        assert_eq!(chats.shown_hidden(), vec![ChatKey::new("a1", 103)]);
+        // Hidden again in every window: gone from the pickers, still kept.
+        chats.lock_window(1);
+        assert_eq!(chats.targets(&stores, &names, &English).len(), 2);
+        assert!(chats.handle(&ChatKey::new("a1", 103)).is_some());
+        // An account without a store yet: nothing of it.
+        stores.clear();
+        assert!(chats.targets(&stores, &names, &English).is_empty());
+    }
+
+    #[test]
+    fn a_hidden_chat_kept_for_automations_stays_silent() {
+        let mut stores = HashMap::from([("a1".to_string(), store())]);
+        let mut td = crate::service::Td::default();
+        let mut chats = Chats::with_list("a1", vec![101], vec![101]);
+        chats.lists.get_mut("a1").unwrap().ready = true;
+        chats.retain(&hiding("a1", 103));
+        let mut cx = Cx {
+            td: &mut td,
+            stores: &mut stores,
+        };
+        chats.new_message(&mut cx, "a1", &message(9, 103, 103, "psst", 100, false));
+        assert!(chats.cards.is_empty(), "no notification");
+        chats.lists.get_mut("a1").unwrap().dirty = false;
+        chats.touched("a1", Touched::Chat(103));
+        assert!(!chats.lists["a1"].dirty, "no row looks again");
+        assert!(chats.unlocked.is_none());
+        let list = &chats.lists["a1"];
+        let rows = rows(&stores["a1"], list, &English).unwrap();
+        assert!(rows.iter().all(|row| row.chat != 103), "no row, no count");
+        assert_eq!(
+            chats.listed("a1"),
+            vec![101],
+            "only the list for the windows"
+        );
     }
 
     #[test]

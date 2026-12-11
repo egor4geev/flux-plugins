@@ -3,11 +3,11 @@
   "properties": {
     "chat": {
       "type": "string",
-      "description": "The chat's key \"<account>:<chat id>\" — the `chat` argument of send_message and read_chat."
+      "description": "The chat's key \"<account>:<chat id>\" — the `chat` argument of send_message and read_chat. For a hidden chat the automation was bound to: its handle \"hidden:…\" (never its key)."
     },
     "chat_title": {
       "type": "string",
-      "description": "The chat's name."
+      "description": "The chat's name; «Hidden chat» for a hidden one."
     },
     "chat_kind": {
       "type": "string",
