@@ -3,7 +3,8 @@
   "properties": {
     "chat": {
       "type": "string",
-      "description": "The chat's key, as the chats tool lists it: \"<account>:<chat id>\"."
+      "title": "Chat",
+      "description": "The chat's key, as the chats tool lists it: \"<account>:<chat id>\". An automation may also give a chat it was bound to, a hidden chat as its handle \"hidden:…\"."
     },
     "text": {
       "type": "string",
@@ -14,5 +15,8 @@
       "description": "The id of the message this one answers (the [id] of a line read_chat or search_chat showed): sent as a reply, quoting it. None — a new message."
     }
   },
-  "required": ["chat", "text"]
+  "required": [
+    "chat",
+    "text"
+  ]
 }

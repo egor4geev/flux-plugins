@@ -422,6 +422,8 @@ struct Open {
     /// A channel's advertisement (part 5) and when they were last asked for.
     ad: Option<Ad>,
     ad_asked: Option<Instant>,
+    /// A hidden chat's automation approvals as the windows have them (0.4.0): cards at the end.
+    approvals: Vec<flux_plugin_api::conversation::Message>,
 }
 
 /// A channel's advertisement in its feed (part 5): TDLib's `sponsoredMessage`, after the last post.
@@ -490,6 +492,7 @@ impl Open {
             keyboard_asked: 0,
             ad: None,
             ad_asked: None,
+            approvals: Vec::new(),
         }
     }
 
@@ -526,6 +529,8 @@ impl Open {
             ad.shown = None;
             ad.dirty = false;
         }
+        // The approvals' cards too: put again at the end of the batch.
+        self.approvals.clear();
     }
 
     /// Keeps a message of the chat, what it answers, the album it is in.
@@ -664,6 +669,7 @@ impl Open {
             .values()
             .map(|converted| converted.message.clone())
             .chain(self.ad.as_ref().and_then(|ad| ad.shown.clone()))
+            .chain(self.approvals.iter().cloned())
             .collect();
         messages.sort_by_key(|message| message.order);
         let mut changes = vec![conv::clear(), conv::put(messages)];
@@ -723,6 +729,9 @@ pub struct Feed {
     /// The start parameters of bots' chats opened by a link (`t.me/<bot>?start=…`, part 5): sent
     /// with the chat's Start ([`Feed::set_start_parameter`]).
     start_parameters: HashMap<ChatKey, String>,
+    /// The automation approvals' cards each hidden chat's feed ends with while a window shows it
+    /// (0.4.0, [`Feed::set_approvals`]): the service's, never stored.
+    approvals: HashMap<ChatKey, Vec<flux_plugin_api::conversation::Message>>,
     /// The chats whose pinned bar the user hid (part 5), by `<account>:<chat>`: the newest pinned
     /// message then — the bar comes back with a newer one. Read from the storage when first
     /// needed; hidden chats' only here.
@@ -777,6 +786,7 @@ impl Feed {
         Feed {
             chats: HashMap::new(),
             start_parameters: HashMap::new(),
+            approvals: HashMap::new(),
             ready: HashSet::new(),
             asked: HashSet::new(),
             downloading: HashSet::new(),
@@ -1730,6 +1740,8 @@ impl Feed {
                 let store = cx.stores.get(&key.account);
                 let (_, converted) = convert_all(cx, key, open, &ids, &self.media);
                 open.dirty.clear();
+                // The cards come again after the fill (the end of the batch).
+                open.approvals.clear();
                 let mut changes = vec![conv::clear(), conv::put(converted)];
                 changes.extend(open.state(store, key.chat));
                 for window in windows {
@@ -1811,6 +1823,7 @@ impl Feed {
                     .next_back()
                     .map_or(target, |(id, _)| open.shown_id(*id));
                 let (older, newer) = (open.older, open.newer);
+                open.approvals.clear();
                 open.queue.extend([
                     conv::clear(),
                     conv::put(converted),
@@ -2603,6 +2616,15 @@ impl Feed {
         );
     }
 
+    /// The approvals' cards of the hidden chats a window shows (0.4.0): each open feed puts or
+    /// removes its own at the end of the batch.
+    pub fn set_approvals(
+        &mut self,
+        cards: HashMap<ChatKey, Vec<flux_plugin_api::conversation::Message>>,
+    ) {
+        self.approvals = cards;
+    }
+
     /// A message of an open chat as TDLib gave it (part 6: what Reply with Claude attaches).
     pub fn message(&self, key: &ChatKey, id: i64) -> Option<&Value> {
         self.chats.get(key)?.raw.get(&id)
@@ -3120,6 +3142,7 @@ impl Feed {
             frames,
             pins_hidden,
             start_parameters,
+            approvals,
             ..
         } = self;
         for (key, open) in chats.iter_mut() {
@@ -3279,6 +3302,23 @@ impl Feed {
                     .copied()
                     .collect();
                 open.dirty.extend(found);
+            }
+            // A hidden chat's approvals (0.4.0): the cards follow the service's list.
+            let wanted = approvals.get(key).map_or(&[][..], Vec::as_slice);
+            if open.approvals != wanted {
+                let gone: Vec<String> = open
+                    .approvals
+                    .iter()
+                    .filter(|shown| !wanted.iter().any(|card| card.id == shown.id))
+                    .map(|shown| shown.id.clone())
+                    .collect();
+                if !gone.is_empty() {
+                    changes.push(conv::remove(gone));
+                }
+                if !wanted.is_empty() {
+                    changes.push(conv::put(wanted.to_vec()));
+                }
+                open.approvals = wanted.to_vec();
             }
             if !changes.is_empty() {
                 for window in &open.windows {

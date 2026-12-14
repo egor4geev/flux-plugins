@@ -32,20 +32,29 @@
 //! chat, the message and what it answers in Claude's lines, the tools to call with their
 //! arguments spelled out.
 //!
+//! Automations (0.4.0, Flux API 0.9): a call of a flow comes with the chats the flow was bound to
+//! (`tools::call_grants`) — [`Access`]: such a chat of the list is served even when it isn't
+//! available to agents, and a hidden one by its handle while the service keeps the hidden chats
+//! (since the phrase's entry): its answers and steps call it «Hidden chat» and its handle, never
+//! its title or id. People's own sessions have no grants: their rule is unchanged. Each check
+//! later on (a page, a card's Send) is made again with the call's grants.
+//!
 //! What Claude reads is English, a message a line ([`message_line`]); how the step looks — its
 //! line, its dates, the excerpt ([`excerpt_line`]) — is in the interface's language ([`Words`]).
 //! The formatters need no host: tested natively.
 
 use std::collections::{BTreeMap, HashMap};
 
-use flux_plugin_api::automation::{EventSource, TriggerEvent, TriggerSubscription, is_subscribed};
+use flux_plugin_api::automation::{EventScope, EventSource, TriggerEvent};
 use flux_plugin_api::system::{self, LocalTime};
 use flux_plugin_api::tools::{self, Confirmation, ToolOutput};
 use flux_plugin_api::{log, service};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::automations::{self, Bindings, Reach};
 use crate::chats::Chats;
+use crate::hidden;
 use crate::model::{ChatKey, Note, Words, unix_now};
 use crate::profile::{When, short_date, size_text};
 use crate::service::{Asked, Cx, HostWords};
@@ -58,11 +67,14 @@ use crate::summary;
 pub enum ClaudeAsk {
     /// Available to Claude turned on or off (a ⋯ menu, the profile's switch).
     Set { key: ChatKey, on: bool },
-    /// Claude called a tool: Flux's id of the call, the tool's name, its arguments (JSON).
+    /// Claude called a tool: Flux's id of the call, the tool's name, its arguments (JSON), the
+    /// chats its automation was bound to (0.4.0: `tools::call_grants`; none — a person's session).
     Call {
         call: u64,
         tool: String,
         arguments: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        grants: Vec<String>,
     },
     /// The call is gone (Claude was stopped), or its card was answered by the window (Edit,
     /// Don't Send): its paging stops, its card is forgotten.
@@ -130,6 +142,109 @@ pub fn not_available(item: &str) -> String {
         "This chat isn't available to agents: the user turns it on with «{item}» in the chat's ⋯ \
          menu in FluxGram."
     )
+}
+
+// --- What a call may reach (0.4.0) ---
+
+/// A chat a call uses: its key, and the handle a hidden one is named by — never its key or title.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Target {
+    pub key: ChatKey,
+    pub handle: Option<String>,
+}
+
+impl Target {
+    /// A chat of the list, named by its key.
+    pub fn listed(key: ChatKey) -> Self {
+        Target { key, handle: None }
+    }
+
+    /// What the call's answers name it by: the handle, or the key.
+    pub fn name(&self) -> String {
+        self.handle.clone().unwrap_or_else(|| self.key.tab())
+    }
+
+    /// Its title in a step and an answer: «Hidden chat» for a hidden one.
+    pub fn title(&self, store: &Store, words: &dyn Words) -> String {
+        match self.handle {
+            Some(_) => words.tr(HIDDEN_CHAT),
+            None => chat_title(store, self.key.chat),
+        }
+    }
+
+    /// Its header for Claude (English, as all Claude reads): a hidden one's says its kind only,
+    /// with no account.
+    pub fn header(&self, store: &Store, account: Option<&str>) -> String {
+        match self.handle {
+            Some(_) => format!("\"{HIDDEN_CHAT}\" — {}", kind_name(store, self.key.chat)),
+            None => chat_header(store, self.key.chat, account),
+        }
+    }
+}
+
+/// A hidden chat's name in the answers and the steps of the calls bound to it.
+pub const HIDDEN_CHAT: &str = "Hidden chat";
+
+/// What a call may reach: the chats available to agents, and those its automation was bound to
+/// (`grants`: keys of the list, handles of hidden chats the service keeps).
+pub struct Access<'a> {
+    pub chats: &'a Chats,
+    pub grants: &'a [String],
+}
+
+impl Access<'_> {
+    fn granted(&self, name: &str) -> bool {
+        self.grants.iter().any(|grant| grant.trim() == name)
+    }
+
+    /// The chat a call's argument names, if the call may use it: a handle — granted and resolved
+    /// among the hidden chats kept; a key — available to agents, or granted and in the list.
+    pub fn target(&self, text: &str) -> Option<Target> {
+        let text = text.trim();
+        if hidden::is_handle(text) {
+            if !self.granted(text) {
+                return None;
+            }
+            let key = self.chats.resolve(text)?;
+            return Some(Target {
+                key,
+                handle: Some(text.to_string()),
+            });
+        }
+        let key = ChatKey::parse(text)?;
+        let target = Target::listed(key);
+        self.allows(&target).then_some(target)
+    }
+
+    /// The call may still use the chat: the same rule at a later step (a page, a card's Send).
+    pub fn allows(&self, target: &Target) -> bool {
+        match &target.handle {
+            Some(handle) => {
+                self.granted(handle) && self.chats.resolve(handle).as_ref() == Some(&target.key)
+            }
+            None => {
+                self.chats.claude_available(&target.key)
+                    || (self.granted(&target.key.tab()) && self.chats.is_listed(&target.key))
+            }
+        }
+    }
+
+    /// The chats granted that aren't available to agents anyway: what `chats` lists besides.
+    pub fn extra(&self) -> Vec<Target> {
+        let mut out: Vec<Target> = Vec::new();
+        for grant in self.grants {
+            let Some(target) = self.target(grant) else {
+                continue;
+            };
+            if target.handle.is_none() && self.chats.claude_available(&target.key) {
+                continue;
+            }
+            if !out.contains(&target) {
+                out.push(target);
+            }
+        }
+        out
+    }
 }
 
 // --- The tools' calls, in the service ---
@@ -293,7 +408,7 @@ impl Reading {
 pub struct Searching {
     pub query: String,
     /// One chat's search; none — every available chat's.
-    pub chat: Option<ChatKey>,
+    pub chat: Option<Target>,
     pub limit: usize,
     /// The chats still to answer.
     pub waiting: usize,
@@ -320,6 +435,8 @@ pub struct Sending {
 #[derive(Debug, Clone)]
 pub struct Reacting {
     pub chat: ChatKey,
+    /// A hidden chat's handle (0.4.0): the call names it so.
+    pub handle: Option<String>,
     pub title: String,
     pub account: Option<String>,
     pub message_id: i64,
@@ -379,8 +496,10 @@ impl Reacting {
 #[derive(Debug, Clone)]
 pub struct Forwarding {
     pub from: ChatKey,
+    pub from_handle: Option<String>,
     pub from_title: String,
     pub chat: ChatKey,
+    pub handle: Option<String>,
     pub title: String,
     pub account: Option<String>,
     /// In the order Telegram wants them: strictly increasing.
@@ -427,7 +546,7 @@ impl Forwarding {
 /// A call in progress.
 #[derive(Debug)]
 pub enum Job {
-    Read { chat: ChatKey, reading: Reading },
+    Read { chat: Target, reading: Reading },
     Search(Searching),
     Send(Sending),
     React(Reacting),
@@ -466,6 +585,8 @@ pub type Confirmed = Result<ConfirmedAction, (Option<u64>, Answer)>;
 pub struct Call {
     pub window: Option<u64>,
     pub job: Job,
+    /// The chats its automation was bound to (0.4.0): each later check is made with them.
+    pub grants: Vec<String>,
 }
 
 /// The tools' calls in progress, by Flux's id.
@@ -1298,7 +1419,7 @@ pub fn read_step(
 /// A read page's text for Claude: the header, the messages oldest first, the cursor.
 pub fn read_text(
     store: &Store,
-    chat: &ChatKey,
+    chat: &Target,
     account: Option<&str>,
     reading: &mut Reading,
     clock: Clock,
@@ -1306,8 +1427,8 @@ pub fn read_text(
     let page = reading.page();
     let mut text = format!(
         "Chat {} — key {}\n",
-        chat_header(store, chat.chat, account),
-        chat.tab()
+        chat.header(store, account),
+        chat.name()
     );
     if page.is_empty() {
         text.push_str(match reading.from {
@@ -1354,18 +1475,38 @@ impl Tools {
         chats: &Chats,
         names: &HashMap<String, String>,
         window: Option<u64>,
-        (call, tool, arguments): (u64, &str, &str),
+        (call, tool, arguments, grants): (u64, &str, &str, Vec<String>),
     ) {
         let words = HostWords;
         let clock = now();
         let item = words.tr(ITEM);
+        let access = Access {
+            chats,
+            grants: &grants,
+        };
         let available = |text: &str| {
-            ChatKey::parse(text.trim())
-                .filter(|key| cx.stores.contains_key(&key.account) && chats.claude_available(key))
+            access
+                .target(text)
+                .filter(|target| cx.stores.contains_key(&target.key.account))
+        };
+        // A call in progress keeps its window and its grants.
+        let keep = |job: Job| Call {
+            window,
+            job,
+            grants: grants.clone(),
         };
         match tool {
             "chats" => {
-                let keys = available_chats(cx, chats, names);
+                let mut keys: Vec<Target> = available_chats(cx, chats, names)
+                    .into_iter()
+                    .map(Target::listed)
+                    .collect();
+                keys.extend(
+                    access
+                        .extra()
+                        .into_iter()
+                        .filter(|target| cx.stores.contains_key(&target.key.account)),
+                );
                 respond(
                     window,
                     call,
@@ -1385,20 +1526,15 @@ impl Tools {
                 }
                 let reading = Reading::new(args.from, args.limit);
                 cx.td.send(
-                    &key.account,
-                    history_request(key.chat, reading.first()),
+                    &key.key.account,
+                    history_request(key.key.chat, reading.first()),
                     Asked::Claude(Ask {
                         call,
-                        chat: key.clone(),
+                        chat: key.key.clone(),
                     }),
                 );
-                self.calls.insert(
-                    call,
-                    Call {
-                        window,
-                        job: Job::Read { chat: key, reading },
-                    },
-                );
+                self.calls
+                    .insert(call, keep(Job::Read { chat: key, reading }));
             }
             "search_chat" => {
                 let args = match search_args(arguments) {
@@ -1410,7 +1546,10 @@ impl Tools {
                         Some(key) => vec![key],
                         None => return respond(window, call, Answer::error(&not_available(&item))),
                     },
-                    None => available_chats(cx, chats, names),
+                    None => available_chats(cx, chats, names)
+                        .into_iter()
+                        .map(Target::listed)
+                        .collect(),
                 };
                 if keys.is_empty() {
                     return respond(
@@ -1424,16 +1563,16 @@ impl Tools {
                 }
                 for key in &keys {
                     cx.td.send(
-                        &key.account,
+                        &key.key.account,
                         search_request(
-                            key.chat,
+                            key.key.chat,
                             &args.query,
                             args.before.unwrap_or_default(),
                             args.limit,
                         ),
                         Asked::Claude(Ask {
                             call,
-                            chat: key.clone(),
+                            chat: key.key.clone(),
                         }),
                     );
                 }
@@ -1446,13 +1585,7 @@ impl Tools {
                     more: Vec::new(),
                     failed: None,
                 };
-                self.calls.insert(
-                    call,
-                    Call {
-                        window,
-                        job: Job::Search(searching),
-                    },
-                );
+                self.calls.insert(call, keep(Job::Search(searching)));
             }
             "send_message" => {
                 let args = match send_args(arguments) {
@@ -1466,11 +1599,15 @@ impl Tools {
                     return respond(window, call, Answer::error(OFFLINE));
                 }
                 let empty = Store::default();
-                let store = cx.stores.get(&key.account).unwrap_or(&empty);
+                let store = cx.stores.get(&key.key.account).unwrap_or(&empty);
                 let card = Card {
-                    title: chat_title(store, key.chat),
-                    account: names.get(&key.account).cloned(),
-                    chat: key.clone(),
+                    title: key.title(store, &words),
+                    account: names
+                        .get(&key.key.account)
+                        .cloned()
+                        .filter(|_| key.handle.is_none()),
+                    chat: key.key.clone(),
+                    handle: key.handle.clone(),
                     text: args.text,
                     reply: None,
                 };
@@ -1478,11 +1615,12 @@ impl Tools {
                 let send_ok = match args.reply_to {
                     Some(id) => {
                         cx.td.send(
-                            &key.account,
-                            json!({"@type": "getMessage", "chat_id": key.chat, "message_id": id}),
+                            &key.key.account,
+                            json!({"@type": "getMessage", "chat_id": key.key.chat,
+                                "message_id": id}),
                             Asked::Claude(Ask {
                                 call,
-                                chat: key.clone(),
+                                chat: key.key.clone(),
                             }),
                         );
                         true
@@ -1495,13 +1633,7 @@ impl Tools {
                         reply_to: args.reply_to,
                         pending: None,
                     };
-                    self.calls.insert(
-                        call,
-                        Call {
-                            window,
-                            job: Job::Send(sending),
-                        },
-                    );
+                    self.calls.insert(call, keep(Job::Send(sending)));
                 }
             }
             "add_reaction" | "remove_reaction" => {
@@ -1516,24 +1648,22 @@ impl Tools {
                     return respond(window, call, Answer::error(OFFLINE));
                 }
                 let empty = Store::default();
-                let store = cx.stores.get(&key.account).unwrap_or(&empty);
+                let store = cx.stores.get(&key.key.account).unwrap_or(&empty);
                 let reacting = Reacting {
-                    title: chat_title(store, key.chat),
-                    account: names.get(&key.account).cloned(),
-                    chat: key,
+                    title: key.title(store, &words),
+                    account: names
+                        .get(&key.key.account)
+                        .cloned()
+                        .filter(|_| key.handle.is_none()),
+                    handle: key.handle,
+                    chat: key.key,
                     message_id: args.message_id,
                     emoji: args.emoji,
                     remove: tool == "remove_reaction",
                     sent: false,
                 };
                 if show_confirmation(window, call, &reacting.confirmation(&words)) {
-                    self.calls.insert(
-                        call,
-                        Call {
-                            window,
-                            job: Job::React(reacting),
-                        },
-                    );
+                    self.calls.insert(call, keep(Job::React(reacting)));
                 }
             }
             "forward_messages" => {
@@ -1545,7 +1675,7 @@ impl Tools {
                 else {
                     return respond(window, call, Answer::error(&not_available(&item)));
                 };
-                if from.account != key.account {
+                if from.key.account != key.key.account {
                     return respond(
                         window,
                         call,
@@ -1556,10 +1686,10 @@ impl Tools {
                     return respond(window, call, Answer::error(OFFLINE));
                 }
                 let empty = Store::default();
-                let store = cx.stores.get(&key.account).unwrap_or(&empty);
+                let store = cx.stores.get(&key.key.account).unwrap_or(&empty);
                 if store
                     .chats
-                    .get(&from.chat)
+                    .get(&from.key.chat)
                     .is_some_and(|chat| chat.protected)
                 {
                     return respond(
@@ -1568,16 +1698,19 @@ impl Tools {
                         Answer::error("This chat doesn't allow forwarding its messages."),
                     );
                 }
+                let hidden = from.handle.is_some() || key.handle.is_some();
                 let forwarding = Forwarding {
-                    from_title: chat_title(store, from.chat),
-                    title: chat_title(store, key.chat),
-                    account: names.get(&key.account).cloned(),
+                    from_title: from.title(store, &words),
+                    title: key.title(store, &words),
+                    account: names.get(&key.key.account).cloned().filter(|_| !hidden),
                     message_ids: args.message_ids,
                     send_copy: args.send_copy,
                     lines: Vec::new(),
                     sent: false,
-                    from,
-                    chat: key,
+                    from: from.key,
+                    from_handle: from.handle,
+                    chat: key.key,
+                    handle: key.handle,
                 };
                 // The card shows once the messages are at hand: their lines.
                 cx.td.send(
@@ -1589,13 +1722,7 @@ impl Tools {
                         chat: forwarding.from.clone(),
                     }),
                 );
-                self.calls.insert(
-                    call,
-                    Call {
-                        window,
-                        job: Job::Forward(forwarding),
-                    },
-                );
+                self.calls.insert(call, keep(Job::Forward(forwarding)));
             }
             other => respond(
                 window,
@@ -1619,12 +1746,16 @@ impl Tools {
             return;
         };
         let words = HostWords;
+        let access = Access {
+            chats,
+            grants: &entry.grants,
+        };
         let problem = (value["@type"] == "error")
             .then(|| value["message"].as_str().unwrap_or_default().to_string());
         match &mut entry.job {
             Job::Read { chat, reading } => {
                 // The access again: it may have been turned off while the pages came.
-                let answer = if !chats.claude_available(chat) {
+                let answer = if !access.allows(chat) {
                     Some(Answer::error(&not_available(&words.tr(ITEM))))
                 } else if let Some(problem) = problem {
                     Some(Answer::error(&format!(
@@ -1635,8 +1766,8 @@ impl Tools {
                     match reading.take(&messages) {
                         Some(next) => {
                             cx.td.send(
-                                &chat.account,
-                                history_request(chat.chat, next),
+                                &chat.key.account,
+                                history_request(chat.key.chat, next),
                                 Asked::Claude(ask.clone()),
                             );
                             None
@@ -1644,10 +1775,10 @@ impl Tools {
                         None => {
                             let clock = now();
                             let empty = Store::default();
-                            let store = cx.stores.get(&chat.account).unwrap_or(&empty);
-                            let account = names.get(&chat.account).map(String::as_str);
+                            let store = cx.stores.get(&chat.key.account).unwrap_or(&empty);
+                            let account = names.get(&chat.key.account).map(String::as_str);
                             let (text, page) = read_text(store, chat, account, reading, clock);
-                            let title = chat_title(store, chat.chat);
+                            let title = chat.title(store, &words);
                             let (summary, detail, excerpt) =
                                 read_step(store, &title, reading.from, &page, clock, &words);
                             Some(Answer {
@@ -1760,9 +1891,17 @@ impl Tools {
     /// meanwhile: nothing goes, the call ends with the error (`Err`). None — no such card.
     pub fn confirmed(&mut self, chats: &Chats, call: u64, item: &str) -> Option<Confirmed> {
         let entry = self.calls.get_mut(&call)?;
+        let access = Access {
+            chats,
+            grants: &entry.grants,
+        };
+        let target = |key: &ChatKey, handle: &Option<String>| Target {
+            key: key.clone(),
+            handle: handle.clone(),
+        };
         match &mut entry.job {
             Job::Send(sending) => {
-                if !chats.claude_available(&sending.card.chat) {
+                if !access.allows(&target(&sending.card.chat, &sending.card.handle)) {
                     let window = entry.window;
                     self.calls.remove(&call);
                     let text = format!("Nothing was sent. {}", not_available(item));
@@ -1778,7 +1917,7 @@ impl Tools {
                 if reacting.sent {
                     return None;
                 }
-                if !chats.claude_available(&reacting.chat) {
+                if !access.allows(&target(&reacting.chat, &reacting.handle)) {
                     let window = entry.window;
                     self.calls.remove(&call);
                     let text = format!("Nothing was added. {}", not_available(item));
@@ -1796,8 +1935,8 @@ impl Tools {
                 if forwarding.sent || forwarding.lines.is_empty() {
                     return None;
                 }
-                if !chats.claude_available(&forwarding.from)
-                    || !chats.claude_available(&forwarding.chat)
+                if !access.allows(&target(&forwarding.from, &forwarding.from_handle))
+                    || !access.allows(&target(&forwarding.chat, &forwarding.handle))
                 {
                     let window = entry.window;
                     self.calls.remove(&call);
@@ -1839,6 +1978,7 @@ impl Tools {
                     Call {
                         window: entry.window,
                         job: other,
+                        grants: entry.grants,
                     },
                 );
                 None
@@ -1898,6 +2038,7 @@ impl Tools {
         let Some(Call {
             window,
             job: Job::Send(sending),
+            ..
         }) = found.and_then(|id| self.calls.remove(&id))
         else {
             return;
@@ -1928,7 +2069,7 @@ impl Tools {
             .iter()
             .filter(|(_, call)| {
                 account.is_none_or(|account| match &call.job {
-                    Job::Read { chat, .. } => chat.account == account,
+                    Job::Read { chat, .. } => chat.key.account == account,
                     Job::Send(sending) => sending.card.chat.account == account,
                     Job::React(reacting) => reacting.chat.account == account,
                     Job::Forward(forwarding) => forwarding.chat.account == account,
@@ -1936,7 +2077,7 @@ impl Tools {
                     Job::Search(searching) => searching
                         .chat
                         .as_ref()
-                        .is_none_or(|key| key.account == account),
+                        .is_none_or(|target| target.key.account == account),
                 })
             })
             .map(|(id, _)| *id)
@@ -2053,18 +2194,21 @@ pub fn search_answer(
     }
     let empty = Store::default();
     let store_of = |key: &ChatKey| stores.get(&key.account).unwrap_or(&empty);
-    let title_of = |key: &ChatKey| chat_title(store_of(key), key.chat);
+    // A hidden chat's search (0.4.0) names it «Hidden chat»; a search of all has none.
+    let title_of = |key: &ChatKey| match &searching.chat {
+        Some(target) if &target.key == key => target.title(store_of(key), words),
+        _ => chat_title(store_of(key), key.chat),
+    };
     let query = &searching.query;
     let count = searching.found.len();
     let mut text = match &searching.chat {
-        Some(key) => format!(
+        Some(target) => format!(
             "Search \"{query}\" in {} — key {}: ",
-            chat_header(
-                store_of(key),
-                key.chat,
-                names.get(&key.account).map(String::as_str)
+            target.header(
+                store_of(&target.key),
+                names.get(&target.key.account).map(String::as_str)
             ),
-            key.tab()
+            target.name()
         ),
         None => format!("Search \"{query}\" in every chat available to agents: "),
     };
@@ -2115,7 +2259,7 @@ pub fn search_answer(
         text.push_str(&format!("Some chats couldn't be searched: {problem}\n"));
     }
     let summary = match &searching.chat {
-        Some(key) => words.trf("Search «{0}» in «{1}»", &[query, &title_of(key)]),
+        Some(target) => words.trf("Search «{0}» in «{1}»", &[query, &title_of(&target.key)]),
         None => words.trf("Search «{0}»", &[query]),
     };
     let detail = match count {
@@ -2134,7 +2278,7 @@ pub fn search_answer(
 /// The `chats` tool's text and step: the chats available to Claude across the accounts.
 pub fn chats_answer(
     stores: &HashMap<String, Store>,
-    keys: &[ChatKey],
+    keys: &[Target],
     names: &HashMap<String, String>,
     item: &str,
     clock: Clock,
@@ -2155,15 +2299,16 @@ pub fn chats_answer(
         keys.len()
     );
     let mut titles = Vec::new();
-    for key in keys {
+    for target in keys {
+        let key = &target.key;
         let Some(store) = stores.get(&key.account) else {
             continue;
         };
         let account = names.get(&key.account).map(String::as_str);
         text.push_str(&format!(
             "- {} — key {}",
-            chat_header(store, key.chat, account),
-            key.tab()
+            target.header(store, account),
+            target.name()
         ));
         if let Some(chat) = store.chats.get(&key.chat) {
             if chat.unread_count > 0 {
@@ -2175,7 +2320,7 @@ pub fn chats_answer(
             }
         }
         text.push('\n');
-        titles.push(format!("**{}**", escape(&chat_title(store, key.chat))));
+        titles.push(format!("**{}**", escape(&target.title(store, words))));
     }
     Answer {
         text: text.trim_end().to_string(),
@@ -2515,16 +2660,20 @@ pub fn is_mention(store: &Store, my_username: Option<&str>, message: &Value) -> 
     check_formatted(&content["text"]) || check_formatted(&content["caption"])
 }
 
-/// Builds subscribed automation [`TriggerEvent`]s for a newly arrived message in a chat that is
-/// already confirmed to be available to agents (never hidden).
+/// The automation events of a newly arrived message, each with its scope
+/// ([`crate::automations::scope`]): `reach` says what the chat is to automations. A hidden
+/// chat's are private: the handle and «Hidden chat» in the payload, the label and the event's id —
+/// never its key or title.
 pub fn message_triggers(
     store: &Store,
     key: &ChatKey,
     my_username: Option<&str>,
     message: &Value,
-    subs: &[TriggerSubscription],
-) -> Vec<TriggerEvent> {
-    if subs.is_empty() {
+    bindings: &Bindings,
+    reach: &Reach,
+    words: &dyn Words,
+) -> Vec<(TriggerEvent, EventScope)> {
+    if bindings.is_empty() || *reach == Reach::Out {
         return Vec::new();
     }
     let Some(msg_id) = message["id"].as_i64().filter(|&id| id != 0) else {
@@ -2538,40 +2687,49 @@ pub fn message_triggers(
     let is_direct = chat_kind == "private chat";
     let mention = is_mention(store, my_username, message);
     let self_echo = own(store, message);
-    let title = chat_title(store, key.chat);
+    let title = match reach {
+        Reach::Hidden(_) => words.tr(HIDDEN_CHAT),
+        _ => chat_title(store, key.chat),
+    };
     let sender = author(store, message);
     let created_at_unix = message["date"].as_u64().filter(|&d| d > 0);
-    let payload = json!({
-        "chat": key.tab(),
-        "chat_title": title,
-        "chat_kind": chat_kind,
-        "message_id": msg_id.to_string(),
-        "sender": sender,
-        "text": text,
-        "is_mention": mention,
-        "is_direct": is_direct,
-    })
-    .to_string();
-
-    let mut out = Vec::new();
     let candidates = [
         ("new-message", true),
         ("mention", mention),
         ("direct-message", is_direct),
     ];
+    let mut out = Vec::new();
     for (trigger_id, matched) in candidates {
-        if matched && is_subscribed(subs, trigger_id) {
-            out.push(TriggerEvent {
+        let Some((scope, target)) = matched
+            .then(|| automations::scope(bindings, trigger_id, reach))
+            .flatten()
+        else {
+            continue;
+        };
+        let payload = json!({
+            "chat": target,
+            "chat_title": title,
+            "chat_kind": chat_kind,
+            "message_id": msg_id.to_string(),
+            "sender": sender,
+            "text": text,
+            "is_mention": mention,
+            "is_direct": is_direct,
+        })
+        .to_string();
+        out.push((
+            TriggerEvent {
                 trigger_id: trigger_id.to_string(),
-                event_id: format!("{trigger_id}:{}:{msg_id}", key.tab()),
+                event_id: automations::event_id(trigger_id, &target, msg_id),
                 source: EventSource::OtherPerson,
                 self_echo,
-                origin_target: Some(key.tab()),
+                origin_target: Some(target.clone()),
                 label: Some(title.clone()),
-                payload: payload.clone(),
+                payload,
                 created_at_unix,
-            });
-        }
+            },
+            scope,
+        ));
     }
     out
 }
@@ -2611,6 +2769,9 @@ pub fn quoted(store: &Store, message: &Value, words: &dyn Words) -> Quoted {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Card {
     pub chat: ChatKey,
+    /// A hidden chat's handle (0.4.0): the card and the answers name it «Hidden chat».
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<String>,
     /// The chat's title.
     pub title: String,
     /// The account's name, with two accounts or more: dim after the title.
@@ -2814,7 +2975,9 @@ pub fn reply_session(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hidden::HiddenList;
     use crate::model::English;
+    use flux_plugin_api::automation::TriggerSubscription;
 
     /// 2026-11-17 12:00 UTC.
     const NOW: i64 = 1_794_916_800;
@@ -3113,7 +3276,7 @@ mod tests {
         let key = ChatKey::new("a1", -5);
         let mut reading = Reading::new(From::Newest, 2);
         reading.take(&page(10..=12));
-        let (text, page) = read_text(&store, &key, None, &mut reading, MSK);
+        let (text, page) = read_text(&store, &Target::listed(key), None, &mut reading, MSK);
         assert_eq!(page.len(), 2);
         assert!(text.starts_with("Chat \"Backend · team\" — group — key a1:-5\n"));
         assert!(text.ends_with("Older: before=11"), "{text}");
@@ -3138,6 +3301,7 @@ mod tests {
     fn card(reply: bool) -> Card {
         Card {
             chat: ChatKey::new("a1", -5),
+            handle: None,
             title: "Backend · team".into(),
             account: None,
             text: "**Yes**, at 3.\nSee you".into(),
@@ -3262,6 +3426,7 @@ mod tests {
                 reply_to: Some(42),
                 pending: None,
             }),
+            grants: Vec::new(),
         };
         let mut tools = Tools::default();
         tools.calls.insert(9, sending());
@@ -3296,6 +3461,180 @@ mod tests {
         assert_eq!(tools.confirmed(&on, 9, ITEM), None);
     }
 
+    // --- Automations' grants (0.4.0) ---
+
+    /// `a1`'s list: -5 available to agents, 7 not; 900 hidden (kept since a phrase): its handle.
+    fn granted_world() -> (Chats, String) {
+        let mut hidden = HiddenList::default();
+        hidden.hide("a1", 900);
+        hidden.ensure_secret();
+        let handle = hidden.handle("a1", 900).unwrap();
+        let mut chats = Chats::with_list("a1", vec![-5, 7], vec![-5]);
+        chats.keep_hidden(hidden);
+        (chats, handle)
+    }
+
+    #[test]
+    fn grants_open_bound_chats_to_their_automation_only() {
+        let (chats, handle) = granted_world();
+        let none: Vec<String> = Vec::new();
+        let person = Access {
+            chats: &chats,
+            grants: &none,
+        };
+        // A person's session: available chats only, as before.
+        assert_eq!(
+            person.target(" a1:-5 "),
+            Some(Target::listed(ChatKey::new("a1", -5)))
+        );
+        assert_eq!(person.target("a1:7"), None);
+        assert_eq!(person.target(&handle), None);
+        assert_eq!(person.target("a1:900"), None);
+        assert!(person.extra().is_empty());
+        // An automation bound to 7 and to the hidden chat.
+        let grants = vec!["a1:7".to_string(), handle.clone(), "a1:8".to_string()];
+        let flow = Access {
+            chats: &chats,
+            grants: &grants,
+        };
+        assert_eq!(
+            flow.target("a1:7"),
+            Some(Target::listed(ChatKey::new("a1", 7)))
+        );
+        assert_eq!(flow.target("a1:8"), None, "granted, but not in the list");
+        let hidden = flow.target(&handle).expect("granted and kept");
+        assert_eq!(hidden.key, ChatKey::new("a1", 900));
+        assert_eq!(hidden.name(), handle);
+        // The hidden chat's key never serves, granted handle or not.
+        assert_eq!(flow.target("a1:900"), None);
+        assert!(flow.allows(&hidden));
+        // `chats` lists the granted ones besides the available ones.
+        let extra: Vec<String> = flow.extra().iter().map(Target::name).collect();
+        assert_eq!(extra, ["a1:7".to_string(), handle.clone()]);
+        // Another handle, or no phrase entered since the start: nothing.
+        let other = vec!["hidden:AAAAAAAAAAAAAAAAAAAAAA".to_string()];
+        let stranger = Access {
+            chats: &chats,
+            grants: &other,
+        };
+        assert_eq!(stranger.target("hidden:AAAAAAAAAAAAAAAAAAAAAA"), None);
+        let locked = Chats::with_list("a1", vec![-5, 7], vec![-5]);
+        let before = Access {
+            chats: &locked,
+            grants: &grants,
+        };
+        assert_eq!(before.target(&handle), None);
+        assert!(!before.allows(&hidden));
+    }
+
+    #[test]
+    fn writes_are_checked_again_with_the_calls_grants() {
+        let (chats, handle) = granted_world();
+        let hidden_card = Card {
+            chat: ChatKey::new("a1", 900),
+            handle: Some(handle.clone()),
+            title: "Hidden chat".into(),
+            account: None,
+            text: "On my way".into(),
+            reply: None,
+        };
+        let send = |grants: Vec<String>| Call {
+            window: None,
+            job: Job::Send(Sending {
+                card: hidden_card.clone(),
+                reply_to: None,
+                pending: None,
+            }),
+            grants,
+        };
+        let mut tools = Tools::default();
+        tools.calls.insert(1, send(vec![handle.clone()]));
+        assert!(matches!(
+            tools.confirmed(&chats, 1, ITEM),
+            Some(Ok(ConfirmedAction::Send { chat, .. })) if chat == ChatKey::new("a1", 900)
+        ));
+        tools.calls.clear();
+        tools.calls.insert(2, send(Vec::new()));
+        assert!(matches!(tools.confirmed(&chats, 2, ITEM), Some(Err(_))));
+        // Forwarding: both sides must be served.
+        let forward = |grants: Vec<String>| Call {
+            window: None,
+            job: Job::Forward(Forwarding {
+                from: ChatKey::new("a1", 7),
+                from_handle: None,
+                from_title: "Anna".into(),
+                chat: ChatKey::new("a1", 900),
+                handle: Some(handle.clone()),
+                title: "Hidden chat".into(),
+                account: None,
+                message_ids: vec![1],
+                send_copy: false,
+                lines: vec!["Hi".into()],
+                sent: false,
+            }),
+            grants,
+        };
+        tools.calls.insert(3, forward(vec![handle.clone()]));
+        assert!(
+            matches!(tools.confirmed(&chats, 3, ITEM), Some(Err(_))),
+            "7 not granted"
+        );
+        tools
+            .calls
+            .insert(4, forward(vec![handle.clone(), "a1:7".into()]));
+        assert!(matches!(
+            tools.confirmed(&chats, 4, ITEM),
+            Some(Ok(ConfirmedAction::Forward { .. }))
+        ));
+        // The kept list forgotten (Forget Hidden Chats): nothing more goes there.
+        let forgotten = Chats::with_list("a1", vec![-5, 7], vec![-5]);
+        tools.calls.insert(5, send(vec![handle.clone()]));
+        assert!(matches!(tools.confirmed(&forgotten, 5, ITEM), Some(Err(_))));
+    }
+
+    #[test]
+    fn a_hidden_chat_is_named_by_its_handle_only() {
+        let handle = "hidden:Zm9vYmFyYmF6cXV4cXV1eA".to_string();
+        let target = Target {
+            key: ChatKey::new("a1", -5),
+            handle: Some(handle.clone()),
+        };
+        let stores = HashMap::from([("a1".to_string(), store())]);
+        let store = &stores["a1"];
+        let names = HashMap::from([("a1".to_string(), "Work".to_string())]);
+        let answer = chats_answer(
+            &stores,
+            std::slice::from_ref(&target),
+            &names,
+            ITEM,
+            MSK,
+            &English,
+        );
+        assert!(answer.text.contains(&handle) && answer.text.contains("Hidden chat"));
+        let everything = format!("{answer:?}");
+        assert!(!everything.contains("Backend") && !everything.contains("a1:-5"));
+        assert!(!everything.contains("Work"), "nor its account");
+        let mut reading = Reading::new(From::Newest, 2);
+        reading.take(&page(10..=12));
+        let (text, _) = read_text(store, &target, Some("Work"), &mut reading, MSK);
+        assert!(text.starts_with(&format!("Chat \"Hidden chat\" — group — key {handle}\n")));
+        assert!(!text.contains("Backend") && !text.contains("a1:-5"));
+        let mut searching = Searching {
+            query: "x".into(),
+            chat: Some(target.clone()),
+            limit: 5,
+            waiting: 0,
+            found: Vec::new(),
+            more: Vec::new(),
+            failed: None,
+        };
+        let found = search_answer(&stores, &mut searching, &names, MSK, &English);
+        let everything = format!("{found:?}");
+        assert!(everything.contains("Hidden chat") && everything.contains(&handle));
+        assert!(!everything.contains("Backend") && !everything.contains("a1:-5"));
+        assert_eq!(target.title(store, &English), "Hidden chat");
+    }
+
     #[test]
     fn react_arguments_and_answers() {
         let args = react_args(r#"{"chat": " a1:-5 ", "message_id": "[42]", "emoji": " 👍 "}"#)
@@ -3313,6 +3652,7 @@ mod tests {
 
         let reacting = Reacting {
             chat: ChatKey::new("a1", -5),
+            handle: None,
             title: "Backend · team".into(),
             account: None,
             message_id: 42,
@@ -3387,8 +3727,10 @@ mod tests {
 
         let mut forwarding = Forwarding {
             from: ChatKey::new("a1", -5),
+            from_handle: None,
             from_title: "Backend · team".into(),
             chat: ChatKey::new("a1", 7),
+            handle: None,
             title: "Anna".into(),
             account: None,
             message_ids: vec![42, 44],
@@ -3466,6 +3808,29 @@ mod tests {
         let sub = |id: &str| TriggerSubscription {
             trigger_id: id.into(),
             settings: "{}".into(),
+        };
+        // Chats available to agents: open events, as before 0.4.0.
+        let message_triggers = |store: &Store,
+                                key: &ChatKey,
+                                username: Option<&str>,
+                                message: &Value,
+                                subs: &[TriggerSubscription]|
+         -> Vec<TriggerEvent> {
+            super::message_triggers(
+                store,
+                key,
+                username,
+                message,
+                &Bindings::parse(subs),
+                &Reach::Open(key.tab()),
+                &English,
+            )
+            .into_iter()
+            .map(|(event, scope)| {
+                assert_eq!(scope, EventScope::Open);
+                event
+            })
+            .collect()
         };
 
         // Group message mentioning @egor
@@ -3551,6 +3916,80 @@ mod tests {
                 Some("egor"),
                 &joined,
                 &[sub("new-message")]
+            )
+            .is_empty()
+        );
+
+        // 0.4.0: a hidden chat bound by its handle — a private event naming nothing of the chat.
+        let bound = |chat: &str| TriggerSubscription {
+            trigger_id: "new-message".into(),
+            settings: format!(r#"{{"filter": {{"chat": ["{chat}"]}}}}"#),
+        };
+        let handle = "hidden:Zm9vYmFyYmF6cXV4cXV1eA";
+        let ping = message(504, 103, NOW, text("Ping"));
+        let private = super::message_triggers(
+            &store,
+            &group_key,
+            Some("egor"),
+            &ping,
+            &Bindings::parse(&[bound(handle), sub("new-message")]),
+            &Reach::Hidden(handle.into()),
+            &English,
+        );
+        assert_eq!(private.len(), 1, "only the bound flow, never an open one");
+        let (event, scope) = &private[0];
+        assert_eq!(*scope, EventScope::Private);
+        assert_eq!(event.origin_target.as_deref(), Some(handle));
+        assert_eq!(event.label.as_deref(), Some("Hidden chat"));
+        assert_eq!(event.event_id, format!("new-message:{handle}:504"));
+        let payload: Value = serde_json::from_str(&event.payload).unwrap();
+        assert_eq!(payload["chat"], handle);
+        assert_eq!(payload["chat_title"], "Hidden chat");
+        assert_eq!(payload["text"], "Ping");
+        assert_eq!(payload["sender"], "Petya Smirnov");
+        let everything = serde_json::to_string(&(
+            &event.payload,
+            &event.event_id,
+            &event.label,
+            &event.origin_target,
+        ))
+        .unwrap();
+        assert!(!everything.contains("Backend") && !everything.contains("a1:-5"));
+        // Not bound: nothing; open flows never hear a hidden chat.
+        assert!(
+            super::message_triggers(
+                &store,
+                &group_key,
+                None,
+                &ping,
+                &Bindings::parse(&[sub("new-message")]),
+                &Reach::Hidden(handle.into()),
+                &English,
+            )
+            .is_empty()
+        );
+        // A chat of the list not available to agents: bound flows only.
+        let listed = super::message_triggers(
+            &store,
+            &group_key,
+            None,
+            &ping,
+            &Bindings::parse(&[bound("a1:-5")]),
+            &Reach::Listed("a1:-5".into()),
+            &English,
+        );
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].1, EventScope::Bound);
+        assert_eq!(listed[0].0.label.as_deref(), Some("Backend · team"));
+        assert!(
+            super::message_triggers(
+                &store,
+                &group_key,
+                None,
+                &ping,
+                &Bindings::parse(&[sub("new-message")]),
+                &Reach::Listed("a1:-5".into()),
+                &English,
             )
             .is_empty()
         );

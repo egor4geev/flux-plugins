@@ -6,14 +6,20 @@
 //! nothing tells a phrase cheaper than the derivation: a wrong one is known only by the seal
 //! failing to open. A forgotten phrase is a lost list (the chats stay in Telegram).
 //!
+//! Automations (0.4.0) bind a hidden chat by its handle ([`HiddenList::handle`]): `hidden:` and an
+//! HMAC-SHA256 of the account and the chat under the list's own random secret, sealed with it. A
+//! flow keeps the handle and never the chat; without the phrase nothing ties the two, and a
+//! chat shown again has no handle (one resolves only among the hidden chats).
+//!
 //! No host here: tested natively.
 
 use std::collections::BTreeMap;
 
 use base64::Engine;
-use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::engine::general_purpose::{STANDARD as BASE64, URL_SAFE_NO_PAD};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
+use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
@@ -28,13 +34,54 @@ const BLOCK: usize = 1024;
 /// What the seal binds the list to: this format of it.
 const LABEL: &[u8] = b"fluxgram.hidden-chats.v1";
 
-/// The hidden chats: their ids by account.
+/// A handle's start: what tells it from a chat's key.
+pub const HANDLE: &str = "hidden:";
+/// A handle's characters after [`HANDLE`]: 22 of base64 — 132 bits of the HMAC.
+const HANDLE_CHARS: usize = 22;
+
+/// The hidden chats: their ids by account, and the secret of their handles.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct HiddenList {
     pub accounts: BTreeMap<String, Vec<i64>>,
+    /// The handles' secret (0.4.0): 32 random bytes, base64; made on the first opening of a list
+    /// sealed before it ([`HiddenList::ensure_secret`]) and kept through phrase changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret: Option<String>,
 }
 
 impl HiddenList {
+    /// A secret for the handles, when the list has none; true — made now (seal the list again).
+    pub fn ensure_secret(&mut self) -> bool {
+        if self.secret.is_some() {
+            return false;
+        }
+        self.secret = Some(BASE64.encode(random::<32>()));
+        true
+    }
+
+    /// The handle of a chat the list hides, for automations: `hidden:<22 characters>`; none — not
+    /// hidden here, or no secret yet.
+    pub fn handle(&self, account: &str, chat: i64) -> Option<String> {
+        if !self.contains(account, chat) {
+            return None;
+        }
+        handle_of(self.secret.as_deref()?, account, chat)
+    }
+
+    /// The hidden chat behind a handle: none — no such chat among the hidden ones.
+    pub fn resolve(&self, handle: &str) -> Option<(String, i64)> {
+        if !handle.starts_with(HANDLE) {
+            return None;
+        }
+        let secret = self.secret.as_deref()?;
+        self.accounts.iter().find_map(|(account, chats)| {
+            chats
+                .iter()
+                .find(|chat| handle_of(secret, account, **chat).as_deref() == Some(handle))
+                .map(|chat| (account.clone(), *chat))
+        })
+    }
+
     pub fn contains(&self, account: &str, chat: i64) -> bool {
         self.chats(account).contains(&chat)
     }
@@ -72,6 +119,21 @@ impl HiddenList {
     pub fn forget_account(&mut self, account: &str) -> bool {
         self.accounts.remove(account).is_some()
     }
+}
+
+/// The handle under `secret` (base64): none — a damaged secret.
+fn handle_of(secret: &str, account: &str, chat: i64) -> Option<String> {
+    let secret = BASE64.decode(secret).ok()?;
+    let mut mac = <Hmac<sha2::Sha256> as Mac>::new_from_slice(&secret).ok()?;
+    mac.update(format!("{account}:{chat}").as_bytes());
+    let full = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
+    Some(format!("{HANDLE}{}", &full[..HANDLE_CHARS]))
+}
+
+/// The text is a hidden chat's handle (whatever chat): what the tools and the triggers tell from
+/// a chat's key.
+pub fn is_handle(text: &str) -> bool {
+    text.starts_with(HANDLE)
 }
 
 /// The list as stored: what opens with the right phrase only.
@@ -269,6 +331,56 @@ mod tests {
         let started = std::time::Instant::now();
         let _ = Key::derive("correct horse", random(), ROUNDS);
         println!("{ROUNDS} rounds: {} ms", started.elapsed().as_millis());
+    }
+
+    #[test]
+    fn handles_are_stable_per_chat_and_say_nothing_without_the_secret() {
+        let mut hidden = list(&[-1001234567890, 777000]);
+        assert_eq!(hidden.handle("a1ec86805", 777000), None, "no secret yet");
+        assert!(hidden.ensure_secret());
+        assert!(!hidden.ensure_secret(), "made once");
+        let one = hidden.handle("a1ec86805", -1001234567890).unwrap();
+        let two = hidden.handle("a1ec86805", 777000).unwrap();
+        assert!(one.starts_with(HANDLE) && is_handle(&one));
+        assert_eq!(one.len(), HANDLE.len() + HANDLE_CHARS);
+        assert_ne!(one, two, "differs per chat");
+        assert_eq!(
+            hidden.handle("a1ec86805", -1001234567890).unwrap(),
+            one,
+            "stable"
+        );
+        // Nothing of the chat or the account in it.
+        assert!(!one.contains("1234567890") && !one.contains("a1ec86805"));
+        assert_eq!(
+            hidden.resolve(&one),
+            Some(("a1ec86805".to_string(), -1001234567890))
+        );
+        // Another account's same chat: another handle.
+        hidden.hide("adb1e492b", 777000);
+        assert_ne!(hidden.handle("adb1e492b", 777000).unwrap(), two);
+        // A phrase change keeps the secret, so the handles.
+        let key = Key::derive("correct horse", random(), FAST);
+        let sealed = key.seal(&hidden, random());
+        let (_, opened) = open(&sealed, "correct horse").unwrap();
+        let resealed = Key::derive("battery staple", random(), FAST).seal(&opened, random());
+        let (_, again) = open(&resealed, "battery staple").unwrap();
+        assert_eq!(again.handle("a1ec86805", 777000).unwrap(), two);
+        assert_eq!(again.resolve(&two), Some(("a1ec86805".to_string(), 777000)));
+        // Another list's secret knows nothing of it; an unknown handle resolves to nothing.
+        let mut other = list(&[-1001234567890, 777000]);
+        other.ensure_secret();
+        assert_eq!(other.resolve(&one), None);
+        assert_ne!(other.handle("a1ec86805", 777000).unwrap(), two);
+        assert_eq!(hidden.resolve("hidden:AAAAAAAAAAAAAAAAAAAAAA"), None);
+        assert_eq!(hidden.resolve("a1ec86805:777000"), None);
+        // A chat shown again has no handle: it resolves only among the hidden ones.
+        assert!(hidden.unhide("a1ec86805", 777000));
+        assert_eq!(hidden.resolve(&two), None);
+        assert_eq!(hidden.handle("a1ec86805", 777000), None);
+        // A list sealed before the secret (no field) still opens.
+        let old: HiddenList = serde_json::from_str(r#"{"accounts":{"a1":[5]}}"#).unwrap();
+        assert_eq!(old.secret, None);
+        assert!(old.contains("a1", 5));
     }
 
     #[test]

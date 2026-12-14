@@ -250,6 +250,8 @@ impl Window {
                     call: call.id,
                     tool: call.tool,
                     arguments: call.arguments,
+                    // An automation's bound chats (0.4.0): the service serves them to this call.
+                    grants: tools::call_grants(call.id),
                 });
                 match service::send_json(&ask) {
                     Ok(()) => {

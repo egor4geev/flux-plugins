@@ -7,7 +7,8 @@
     },
     "chat": {
       "type": "string",
-      "description": "The key of the chat to search (from the chats tool); none — every chat available to Claude."
+      "title": "Chat",
+      "description": "The key of the chat to search (from the chats tool); none — every chat available to Claude. An automation may also give a chat it was bound to, a hidden chat as its handle \"hidden:…\"."
     },
     "before": {
       "type": "string",
@@ -20,5 +21,7 @@
       "maximum": 50
     }
   },
-  "required": ["query"]
+  "required": [
+    "query"
+  ]
 }

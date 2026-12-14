@@ -5,8 +5,8 @@
 # the windows draw them.
 id = "flux.fluxgram"
 name = "FluxGram"
-version = "0.3.1"
-api = "0.8"
+version = "0.4.0"
+api = "0.9"
 authors = ["Egor Ageev"]
 description = "Unofficial Telegram client: works through the Telegram API. Your chats and groups in Flux — several accounts, only the chats you add."
 repository = "https://github.com/egor4geev/flux-plugins"
@@ -97,19 +97,21 @@ location = "dialog"
 
 # Agents' tools (src/claude.rs): coding agent sessions of the window get them as
 # mcp__flux__fluxgram_*. They read only the chats the user made available to agents (⋯ → Available
-# to agents, the profile's switch) — never a hidden one; `send_message` asks via Flux's
+# to agents, the profile's switch) — never a hidden one; an automation (API 0.9) also the chats it
+# was bound to (`tools::call_grants`), a hidden one by its handle while the service holds the
+# hidden chats (from the phrase's entry until Flux quits). `send_message` asks via Flux's
 # confirmation card unless the user turned confirmation off in Settings → FluxGram.
 [[tools]]
 name = "chats"
 title = "Chats"
-description = "Lists the Telegram chats the user made available to agents in FluxGram, across their accounts: each chat's key (for read_chat and search_chat), title, kind (private chat, group, channel, bot, saved messages), the account, the unread count and the last message. Call it first when the user asks about their chats or messages. Other chats can't be read: the user turns a chat on with «Available to agents» in its ⋯ menu."
+description = "Lists the Telegram chats the user made available to agents in FluxGram, across their accounts: each chat's key (for read_chat and search_chat), title, kind (private chat, group, channel, bot, saved messages), the account, the unread count and the last message. Call it first when the user asks about their chats or messages. Other chats can't be read: the user turns a chat on with «Available to agents» in its ⋯ menu. An automation also gets the chats it was bound to."
 schema = "tools/chats.json"
 foreign-text = true
 
 [[tools]]
 name = "read_chat"
 title = "Read Chat"
-description = "Reads a page of a chat's messages (one per line, oldest to newest: [id] date author (reply to [id]) (forwarded from …) (edited): text; media described; the user's own messages as You). With no before or around: the newest messages. To go further back, call again with before = the id the page ends with («Older: before=…») until you understand the context. around = a message's id: the page around an old message. The chat's key comes from the chats tool."
+description = "Reads a page of a chat's messages (one per line, oldest to newest: [id] date author (reply to [id]) (forwarded from …) (edited): text; media described; the user's own messages as You). With no before or around: the newest messages. To go further back, call again with before = the id the page ends with («Older: before=…») until you understand the context. around = a message's id: the page around an old message. The chat's key comes from the chats tool, or the automation was bound to it (a hidden chat: its handle hidden:…)."
 schema = "tools/read_chat.json"
 target-arg = "chat"
 foreign-text = true
@@ -117,7 +119,7 @@ foreign-text = true
 [[tools]]
 name = "search_chat"
 title = "Search Chats"
-description = "Searches the messages of one chat (chat = its key) or of every chat available to agents (no chat) for words; the matches newest first, in read_chat's line format, with their ids — read_chat with around = an id shows a match in its context. For more matches of a chat, call again with its chat and before, as the answer says."
+description = "Searches the messages of one chat (chat = its key) or of every chat available to agents (no chat) for words — an automation's chat is searched by its key or handle; the matches newest first, in read_chat's line format, with their ids — read_chat with around = an id shows a match in its context. For more matches of a chat, call again with its chat and before, as the answer says."
 schema = "tools/search_chat.json"
 target-arg = "chat"
 foreign-text = true
@@ -125,7 +127,7 @@ foreign-text = true
 [[tools]]
 name = "send_message"
 title = "Message to a Chat"
-description = "Sends a message to a chat available to agents (chat = its key from the chats tool), as a reply to a message (reply_to = its id) or a new one. Depending on the user's Flux settings, the message may be sent directly or shown on a confirmation card in this chat for the user to send, edit in the chat's field, or decline — the answer says which; after an edit or a decline, don't send it again. Read the chat first (read_chat) so the reply fits the conversation; write in the chat's language and tone."
+description = "Sends a message to a chat available to agents or one the automation was bound to (chat = its key from the chats tool, or the handle hidden:… of a hidden chat), as a reply to a message (reply_to = its id) or a new one. Depending on the user's Flux settings, the message may be sent directly or shown on a confirmation card in this chat for the user to send, edit in the chat's field, or decline — the answer says which; after an edit or a decline, don't send it again. Read the chat first (read_chat) so the reply fits the conversation; write in the chat's language and tone."
 schema = "tools/send_message.json"
 write = true
 target-arg = "chat"
@@ -134,7 +136,7 @@ foreign-text = false
 [[tools]]
 name = "add_reaction"
 title = "Reaction to a Message"
-description = "Adds an emoji reaction to a message in a chat available to agents (chat = its key from the chats tool, message_id = the [id] of the message, emoji = a single emoji such as 👍 or 👀). Depending on the user's Flux settings, the reaction may be added directly or shown on a confirmation card."
+description = "Adds an emoji reaction to a message in a chat available to agents or one the automation was bound to (chat = its key from the chats tool or its handle, message_id = the [id] of the message, emoji = a single emoji such as 👍 or 👀). Depending on the user's Flux settings, the reaction may be added directly or shown on a confirmation card."
 schema = "tools/add_reaction.json"
 write = true
 target-arg = "chat"
@@ -143,7 +145,7 @@ foreign-text = false
 [[tools]]
 name = "remove_reaction"
 title = "Remove a Reaction"
-description = "Removes the user's own emoji reaction from a message in a chat available to agents (chat = its key from the chats tool, message_id = the [id] of the message, emoji = the reaction to take back, such as 👍). Depending on the user's Flux settings, the reaction may be removed directly or shown on a confirmation card."
+description = "Removes the user's own emoji reaction from a message in a chat available to agents or one the automation was bound to (chat = its key from the chats tool or its handle, message_id = the [id] of the message, emoji = the reaction to take back, such as 👍). Depending on the user's Flux settings, the reaction may be removed directly or shown on a confirmation card."
 schema = "tools/remove_reaction.json"
 write = true
 target-arg = "chat"
@@ -152,33 +154,42 @@ foreign-text = false
 [[tools]]
 name = "forward_messages"
 title = "Forward Messages"
-description = "Forwards messages from one chat available to agents to another of the same account (from_chat and chat = their keys from the chats tool, message_ids = the [id]s of the messages, at most 20). With send_copy = true they go as new messages, without «Forwarded from». Depending on the user's Flux settings, they may be forwarded directly or shown on a confirmation card with the messages."
+description = "Forwards messages from one chat available to agents (or bound to the automation) to another of the same account (from_chat and chat = their keys from the chats tool or their handles, message_ids = the [id]s of the messages, at most 20). With send_copy = true they go as new messages, without «Forwarded from». Depending on the user's Flux settings, they may be forwarded directly or shown on a confirmation card with the messages."
 schema = "tools/forward_messages.json"
 write = true
 target-arg = "chat"
 foreign-text = false
 
-# Automations (API 0.8): triggers emit only for chats marked "Available to agents" (never hidden).
+# Automations (API 0.8; 0.9 — bound chats): a trigger reaches every listening flow for a chat marked
+# "Available to agents", and only the flows bound to it (their filter names it) for another chat of
+# the list or a hidden one — that one by its handle, as a private event (never its key or title),
+# from the phrase's entry until Flux quits. A hidden chat stays out of every open flow.
 [[triggers]]
 id = "new-message"
 title = "New Telegram Message"
-description = "Fires when a new message arrives in a chat marked Available to agents."
+description = "Fires on a new message in the chosen chats, or in any chat available to agents when none is chosen."
 source = "other-person"
 payload-schema = "triggers/message.json"
+target-field = "chat"
+target-title = "Chat"
 
 [[triggers]]
 id = "mention"
 title = "Telegram Mention"
-description = "Fires when someone mentions you in a chat marked Available to agents."
+description = "Fires when you're mentioned in the chosen chats, or in any chat available to agents when none is chosen."
 source = "other-person"
 payload-schema = "triggers/message.json"
+target-field = "chat"
+target-title = "Chat"
 
 [[triggers]]
 id = "direct-message"
 title = "Telegram Direct Message"
-description = "Fires when a private direct message arrives in a chat marked Available to agents."
+description = "Fires on a direct message in the chosen chats, or in any private chat available to agents when none is chosen."
 source = "other-person"
 payload-schema = "triggers/message.json"
+target-field = "chat"
+target-title = "Chat"
 
 # Settings → FluxGram → Media (part 4): what plays by itself, what downloads by itself, the cache.
 [[commands]]

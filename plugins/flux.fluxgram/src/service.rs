@@ -12,19 +12,27 @@
 //! feed ([`feed`]: the open chats' messages, sending); answers go to whoever asked. At the end of
 //! a batch both send what changed, and the helper's filter (`fluxgram.chats`) follows the chats in
 //! a list or open, so the rest of Telegram never wakes the plugin.
+//!
+//! Automations (0.4.0, Flux API 0.9, [`crate::automations`]): a new message's events go with the
+//! scope its chat allows — open, bound, private for a hidden chat kept since the phrase's entry;
+//! the helper's filter follows the chats flows bind too; the pickers get the chats
+//! (`automation::set_targets`) when they change; a private run's approvals come here and show as
+//! cards in their hidden chat's feed while a window shows it.
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
-use flux_plugin_api::automation::{self, TriggerSubscription};
+use flux_plugin_api::automation::{self, ApprovalAction, AutomationTarget};
 use flux_plugin_api::process::{self, OutputChannel, ProcessOutput};
 use flux_plugin_api::tools::ConfirmChoice;
 use flux_plugin_api::{Event, host, log, notify, secrets, service, storage, timers, tr, trf};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::automations::{Approvals, Bindings, Reach};
 use crate::convert::MediaOptions;
+use crate::model::ChatKey;
 use crate::model::{
     AccountView, Auth, KEPT, Lines, Me, Next, Note, Parameters, Problem, Request, Screen, SignIn,
     Snapshot, Words, code_log, full_name, looks_like_phone, mask_phone, next_step, parse_auth,
@@ -308,8 +316,13 @@ pub struct Service {
     tools: crate::claude::Tools,
     /// Open windows in activation order (most recent last) for draft handoff on service-routed Edit.
     windows: Vec<u64>,
-    /// Active automation trigger subscriptions (API 0.8): empty means emit nothing.
-    trigger_subs: Vec<TriggerSubscription>,
+    /// What the enabled flows listen to (API 0.8; 0.9 — the chats they bind): empty means emit
+    /// nothing.
+    bindings: Bindings,
+    /// The pickers' chats as last given to Flux (0.4.0).
+    targets_sent: Option<Vec<AutomationTarget>>,
+    /// The approvals of private runs for hidden chats (0.4.0): memory only.
+    approvals: Approvals,
 }
 
 impl Service {
@@ -337,7 +350,9 @@ impl Service {
             filters: HashMap::new(),
             tools: crate::claude::Tools::default(),
             windows: Vec::new(),
-            trigger_subs: Vec::new(),
+            bindings: Bindings::default(),
+            targets_sent: None,
+            approvals: Approvals::default(),
         }
     }
 
@@ -346,7 +361,7 @@ impl Service {
         self.accounts = storage::get(ACCOUNTS).unwrap_or_default();
         let keys: Vec<String> = self.accounts.iter().map(|a| a.key.clone()).collect();
         self.chats.activate(&keys);
-        self.trigger_subs = automation::subscriptions();
+        self.bindings = Bindings::parse(&automation::subscriptions());
         self.start_helper();
         // Windows that started before the service learn the state now.
         self.publish();
@@ -382,11 +397,13 @@ impl Service {
             }
             Event::WindowOpened(window) => self.hello(window),
             Event::TriggersChanged(subs) => {
-                self.trigger_subs = subs;
+                self.bindings = Bindings::parse(&subs);
                 self.sync_filters();
             }
             Event::ToolCalled(call) => {
                 let names = account_names(&self.accounts);
+                // The chats the call's automation was bound to (0.4.0); none for a person's.
+                let grants = flux_plugin_api::tools::call_grants(call.id);
                 let mut cx = Cx {
                     td: &mut self.td,
                     stores: &mut self.stores,
@@ -396,9 +413,21 @@ impl Service {
                     &self.chats,
                     &names,
                     None,
-                    (call.id, &call.tool, &call.arguments),
+                    (call.id, &call.tool, &call.arguments, grants),
                 );
                 self.flush();
+            }
+            // A private run's approval (0.4.0): a card in its hidden chat; another one waits for
+            // Flux to expire it.
+            Event::FlowApproval(item) => {
+                if self.approvals.add(item) {
+                    self.flush();
+                }
+            }
+            Event::FlowApprovalResolved(id) => {
+                if self.approvals.remove(&id).is_some() {
+                    self.flush();
+                }
             }
             Event::ToolCancelled(call) => self.tools.cancel(call),
             Event::ToolConfirmed((call, choice)) => {
@@ -469,6 +498,17 @@ impl Service {
             stores: &mut self.stores,
         };
         self.chats.flush(&mut cx);
+        // The hidden chats kept for automations changed (0.4.0): TDLib's copies of those the
+        // store lacks.
+        if self.chats.take_retained_changed() {
+            self.chats.fetch_retained(&mut cx);
+        }
+        self.push_targets();
+        self.feed.set_approvals(self.approval_cards());
+        let mut cx = Cx {
+            td: &mut self.td,
+            stores: &mut self.stores,
+        };
         self.feed.flush(&mut cx);
         self.profiles.flush(&mut cx);
         self.panels.flush(&mut cx, &mut self.feed);
@@ -486,9 +526,20 @@ impl Service {
             wanted.extend(self.feed.open(&account.key));
             // A profile on show: its person's status, its muting.
             wanted.extend(self.profiles.chats(&account.key));
-            // Active automation triggers: keep agent-available chats subscribed even with no window open.
-            if !self.trigger_subs.is_empty() {
+            // Active automation triggers: keep agent-available chats subscribed even with no
+            // window open, and the chats flows bind (0.4.0) — a hidden one by its handle, while
+            // the service keeps the hidden chats.
+            if !self.bindings.is_empty() {
                 wanted.extend(self.chats.claude_chats(&account.key));
+                for target in self.bindings.targets() {
+                    let key = match crate::hidden::is_handle(target) {
+                        true => self.chats.resolve(target),
+                        false => ChatKey::parse(target).filter(|key| self.chats.is_listed(key)),
+                    };
+                    if let Some(key) = key.filter(|key| key.account == account.key) {
+                        wanted.push(key.chat);
+                    }
+                }
             }
             wanted.sort_unstable();
             wanted.dedup();
@@ -762,21 +813,25 @@ impl Service {
         self.tools.send_update(key, value);
         self.profiles.update(&mut cx, key, value, touched);
         self.panels.update(key, touched);
-        if value["@type"] == "updateNewMessage" && !self.trigger_subs.is_empty() {
+        if value["@type"] == "updateNewMessage" && !self.bindings.is_empty() {
             self.emit_message_triggers(key, &value["message"]);
         }
     }
 
-    /// Emits subscribed API 0.8 automation triggers for a new message, strictly scoped to chats
-    /// marked "Available to agents" (never hidden).
+    /// Emits the automation events of a new message with the scope its chat allows (0.4.0): a
+    /// hidden chat kept since the phrase's entry — private, to flows bound to its handle; a chat
+    /// available to agents — open; another chat of the list — to flows bound to it.
     fn emit_message_triggers(&self, account: &str, message: &Value) {
         let Some(chat_id) = message["chat_id"].as_i64() else {
             return;
         };
-        let chat_key = crate::model::ChatKey::new(account, chat_id);
-        if !self.chats.claude_available(&chat_key) {
-            return;
-        }
+        let chat_key = ChatKey::new(account, chat_id);
+        let reach = match self.chats.handle(&chat_key) {
+            Some(handle) => Reach::Hidden(handle),
+            None if self.chats.claude_available(&chat_key) => Reach::Open(chat_key.tab()),
+            None if self.chats.is_listed(&chat_key) => Reach::Listed(chat_key.tab()),
+            None => return,
+        };
         let Some(store) = self.stores.get(account) else {
             return;
         };
@@ -790,13 +845,97 @@ impl Service {
             &chat_key,
             username,
             message,
-            &self.trigger_subs,
+            &self.bindings,
+            &reach,
+            &HostWords,
         );
-        for event in events {
-            if let Err(err) = automation::emit(&event) {
+        for (event, scope) in events {
+            if let Err(err) = automation::emit_scoped(&event, scope) {
                 log::warn(&format!("Couldn't emit automation trigger: {err}"));
             }
         }
+    }
+
+    /// The pickers' chats (0.4.0), given to Flux when they changed.
+    fn push_targets(&mut self) {
+        // The detail names the account even when it's the only one: never its storage key.
+        let names: HashMap<String, String> = self
+            .accounts
+            .iter()
+            .map(|account| (account.key.clone(), account.name()))
+            .collect();
+        let targets: Vec<AutomationTarget> = self
+            .chats
+            .targets(&self.stores, &names, &HostWords)
+            .into_iter()
+            .map(crate::automations::Target::into_flux)
+            .collect();
+        if self.targets_sent.as_ref() == Some(&targets) {
+            return;
+        }
+        automation::set_targets(&targets);
+        self.targets_sent = Some(targets);
+    }
+
+    /// The approvals' cards of the hidden chats some window shows (0.4.0): by chat.
+    fn approval_cards(&self) -> HashMap<ChatKey, Vec<flux_plugin_api::conversation::Message>> {
+        let mut cards = HashMap::new();
+        for key in self.chats.shown_hidden() {
+            let Some(handle) = self.chats.handle(&key) else {
+                continue;
+            };
+            let items = self.approvals.of(&handle);
+            if items.is_empty() {
+                continue;
+            }
+            let messages = items
+                .iter()
+                .enumerate()
+                .map(|(index, item)| crate::automations::card(item, index, &HostWords))
+                .collect();
+            cards.insert(key, messages);
+        }
+        cards
+    }
+
+    /// A button of an approval's card (0.4.0): Send approves the draft, Edit puts it into the
+    /// chat's field and declines it, Decline declines. The card goes at once.
+    fn approval_pressed(&mut self, window: u64, key: ChatKey, message: &str, button: &str) {
+        let Some(id) = crate::automations::approval_of(message) else {
+            return;
+        };
+        // Only the card of this chat, shown here: its target is this hidden chat's handle.
+        let shown = self.chats.shown_hidden().contains(&key);
+        let item = self
+            .approvals
+            .get(id)
+            .filter(|item| shown && item.target.is_some() && item.target == self.chats.handle(&key))
+            .cloned();
+        let Some(item) = item else {
+            return;
+        };
+        let action = match button {
+            crate::automations::SEND => ApprovalAction::Approve,
+            crate::automations::EDIT if item.allow_edit => {
+                let card = crate::claude::Card {
+                    chat: key.clone(),
+                    handle: None,
+                    title: HostWords.tr(crate::claude::HIDDEN_CHAT),
+                    account: None,
+                    text: item.draft_text.clone(),
+                    reply: None,
+                };
+                let _ = service::send_json_to(window, &Note::ClaudeDraft(card));
+                ApprovalAction::Reject
+            }
+            crate::automations::DECLINE => ApprovalAction::Reject,
+            _ => return,
+        };
+        if let Err(err) = automation::resolve_approval(&item.id, &action) {
+            log::warn(&format!("An approval wasn't resolved: {err}"));
+            return;
+        }
+        self.approvals.remove(&item.id);
     }
 
     /// Executes a confirmed write tool (`send_message`, `add_reaction` / `remove_reaction`,
@@ -808,7 +947,8 @@ impl Service {
             ConfirmChoice::Edit | ConfirmChoice::Rejected => {
                 let edit = choice == ConfirmChoice::Edit;
                 if let Some((answer, draft)) = self.tools.declined_service(call, edit, &HostWords) {
-                    if let Some(card) = draft {
+                    // A hidden chat's draft (0.4.0) goes to no window: it would show the chat.
+                    if let Some(card) = draft.filter(|card| card.handle.is_none()) {
                         let open_windows = self.feed.windows_for(&card.chat);
                         let target_window = self
                             .windows
@@ -1386,6 +1526,11 @@ impl Service {
                 self.chats.hidden(&mut cx, window, ask);
             }
             Request::Folders(ask) => self.chats.folders(ask),
+            Request::Approval {
+                key,
+                message,
+                button,
+            } => self.approval_pressed(window, key, &message, &button),
             // Claude (part 6): the access, the tools' calls.
             Request::Claude(ask) => match ask {
                 crate::claude::ClaudeAsk::Set { key, on } => self.chats.set_claude(&key, on),
@@ -1393,6 +1538,7 @@ impl Service {
                     call,
                     tool,
                     arguments,
+                    grants,
                 } => {
                     let names = account_names(&self.accounts);
                     let mut cx = Cx {
@@ -1404,7 +1550,7 @@ impl Service {
                         &self.chats,
                         &names,
                         Some(window),
-                        (call, &tool, &arguments),
+                        (call, &tool, &arguments, grants),
                     );
                 }
                 crate::claude::ClaudeAsk::Cancel { call } => self.tools.cancel(call),

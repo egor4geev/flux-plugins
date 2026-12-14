@@ -1118,6 +1118,16 @@ impl Tabs {
             (FEED, UiEvent::KeyboardPressed((message, _))) if self.is_ad(&key, &message) => {
                 self.open_ad(&key, &message, false)
             }
+            // An automation's approval card in a hidden chat (0.4.0): the service answers it.
+            (FEED, UiEvent::KeyboardPressed((message, button)))
+                if crate::automations::approval_of(&message).is_some() =>
+            {
+                ask(&Request::Approval {
+                    key,
+                    message,
+                    button,
+                })
+            }
             // A bot's button (part 5).
             (FEED, UiEvent::KeyboardPressed((message, button))) => {
                 self.bot_pressed(&key, message, &button)
@@ -1629,7 +1639,11 @@ impl Tabs {
     /// text and the quote of the message answered, taking the keyboard. The user sends it.
     pub fn claude_draft(&mut self, card: &Card) {
         let key = &card.chat;
-        self.open(key, Some(&card.title));
+        // Keep the open tab's real title (e.g. an unlocked hidden chat whose card carries
+        // «Hidden chat») instead of overwriting it with the card's generic title.
+        let title = (!self.tabs.get(key).is_some_and(|tab| tab.header.is_some()))
+            .then_some(card.title.as_str());
+        self.open(key, title);
         self.go.push(TabGo::Opened(key.clone()));
         let Some(tab) = self.tabs.get(key) else {
             return;
