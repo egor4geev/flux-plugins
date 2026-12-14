@@ -19,13 +19,15 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
+use base64::Engine;
 use flux_plugin_api::agents::{self, AgentInfo};
 use flux_plugin_api::dialog::Ask;
 use flux_plugin_api::host::ui::{self, View};
-use flux_plugin_api::tools::{self, ConfirmChoice, ToolOutput};
+use flux_plugin_api::tools::{self, ConfirmChoice, ToolImage, ToolOutput};
 use flux_plugin_api::view::*;
 use flux_plugin_api::{Event, UiEvent, agent, notify, service, timers, tr, trf};
 
+use crate::asr::{self, AsrAsk, DELETE_CMD as ASR_DELETE_CMD, DOWNLOAD_CMD as ASR_DOWNLOAD_CMD};
 use crate::chat::{self, TabGo, Tabs};
 use crate::claude::{Answer, Card, ClaudeAsk};
 use crate::list::{Go, HIDDEN, HIDE, List};
@@ -73,6 +75,8 @@ pub struct Window {
     cache_asked: Option<u64>,
     /// The Clear All Chat Memory question (Settings → FluxGram → Experimental), by its id.
     memory_clear_asked: Option<u64>,
+    /// The Delete Speech Model question (Settings → FluxGram → Experimental), by its id.
+    asr_delete_asked: Option<u64>,
     /// The views set, by window: an unchanged one isn't set again.
     views: HashMap<&'static str, View>,
     /// Claude's calls passed to the service, not answered yet (part 6).
@@ -99,6 +103,7 @@ impl Window {
             asked: None,
             cache_asked: None,
             memory_clear_asked: None,
+            asr_delete_asked: None,
             views: HashMap::new(),
             calls: HashSet::new(),
             cards: HashMap::new(),
@@ -108,6 +113,7 @@ impl Window {
 
     pub fn activate(&mut self) {
         self.refresh_agent();
+        self.tabs.set_asr_enabled(asr::asr_enabled());
         // The Settings block has its view before the page opens; the service's state follows.
         self.render();
         let _ = service::send_json(&Request::Hello);
@@ -142,6 +148,19 @@ impl Window {
                     .cancel(&tr("Cancel"))
                     .send();
                 self.memory_clear_asked = Some(id);
+            }
+            ASR_DOWNLOAD_CMD => {
+                self.ask(Request::Asr(AsrAsk::DownloadModel));
+            }
+            ASR_DELETE_CMD => {
+                let id = Ask::warning(&tr("Delete the Russian speech model?"))
+                    .message(&tr(
+                        "The downloaded model files (~260 MB) will be removed. You can download them again anytime.",
+                    ))
+                    .danger(&tr("Delete"))
+                    .cancel(&tr("Cancel"))
+                    .send();
+                self.asr_delete_asked = Some(id);
             }
             "open-chat" => {
                 if let Some(key) = argument.and_then(ChatKey::parse) {
@@ -212,6 +231,25 @@ impl Window {
                         tools::respond(call, output(answer));
                     }
                 }
+                // A tool's answer with RAM-only image attachments (API 0.10, `view_media`).
+                Some(Note::ToolImages {
+                    call,
+                    answer,
+                    images,
+                }) => {
+                    if self.calls.remove(&call) {
+                        let decoded: Vec<ToolImage> = images
+                            .into_iter()
+                            .filter_map(|(media_type, b64)| {
+                                base64::engine::general_purpose::STANDARD
+                                    .decode(b64)
+                                    .ok()
+                                    .map(|data| ToolImage { media_type, data })
+                            })
+                            .collect();
+                        tools::respond_with_images(call, output(answer), &decoded);
+                    }
+                }
                 // A `send_message` card (part 6): shown at the call's step, unless the call is gone.
                 Some(Note::Card { call, card }) => {
                     if !self.calls.contains(&call) {
@@ -255,9 +293,12 @@ impl Window {
                 }
                 // Encrypted Agent Memory snapshot (experimental, 0.5.0).
                 Some(Note::Memory(view)) => self.memory.told(view),
+                // Transcript overlay updates for open chat tabs (experimental, 0.6.0).
+                Some(Note::Asr(note)) => self.tabs.asr_told(note),
                 None => {}
             },
             Event::AgentsChanged => self.refresh_agent(),
+            Event::SettingsChanged => self.tabs.set_asr_enabled(asr::asr_enabled()),
             Event::ServiceStarted => {
                 // A service started again never heard of the calls passed to the old one.
                 for call in std::mem::take(&mut self.calls) {
@@ -357,6 +398,12 @@ impl Window {
                 self.memory_clear_asked = None;
                 if answer == Some(0) {
                     self.ask(Request::Memory(MemoryAsk::ClearAll));
+                }
+            }
+            Event::DialogAnswered((id, answer)) if self.asr_delete_asked == Some(id) => {
+                self.asr_delete_asked = None;
+                if answer == Some(0) {
+                    self.ask(Request::Asr(AsrAsk::DeleteModel));
                 }
             }
             Event::DialogAnswered((id, answer))

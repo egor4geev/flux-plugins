@@ -93,6 +93,7 @@ use flux_plugin_api::view::*;
 use flux_plugin_api::{notify, picker, service, system, timers, tr, trf};
 
 use crate::ads::{AdAsk, AdInfo};
+use crate::asr::{AsrAsk, AsrNote, TRANSCRIBE_ACTION, TranscriptOverlay};
 use crate::claude::{Card, ClaudeAsk};
 use crate::convert::{
     ABOUT_AD, COPY_LINK, DELETE, DELETE_FOR_ME, EDIT, FAVE_STICKER, FORWARD, PIN, REPLY,
@@ -207,6 +208,8 @@ struct Tab {
     view: Option<View>,
     /// The chat's advertisement (part 5): what its clicks and About the Ad need.
     ad: Option<AdInfo>,
+    /// Transcript overlay states sent by the service for voice / round video messages (0.6.0).
+    transcripts: HashMap<String, TranscriptOverlay>,
 }
 
 /// A chat's search in its tab: the bar's field, the matches, the words marked in the messages.
@@ -318,6 +321,8 @@ pub struct Tabs {
     requests: u64,
     /// Current default coding agent (API 0.7): button labels & icons.
     default_agent: Option<AgentInfo>,
+    /// Whether local Russian voice/video-note transcription is enabled in Settings (0.6.0).
+    asr_enabled: bool,
 }
 
 impl Tabs {
@@ -348,6 +353,87 @@ impl Tabs {
             claude_drafts: HashMap::new(),
             requests: 0,
             default_agent: None,
+            asr_enabled: false,
+        }
+    }
+
+    /// Updates local transcription toggle state and shows/hides `Aa` overlays in open tabs.
+    pub fn set_asr_enabled(&mut self, enabled: bool) {
+        if self.asr_enabled == enabled {
+            return;
+        }
+        self.asr_enabled = enabled;
+        for (key, tab) in &self.tabs {
+            if tab.gone {
+                continue;
+            }
+            if enabled {
+                let items: Vec<conv::MessageTranscript> = tab
+                    .messages
+                    .values()
+                    .filter(|m| has_transcribable_media(m))
+                    .map(|m| {
+                        tab.transcripts
+                            .get(&m.id)
+                            .cloned()
+                            .unwrap_or_else(|| TranscriptOverlay::idle(&m.id))
+                            .into_api()
+                    })
+                    .collect();
+                if !items.is_empty() {
+                    conv::transcripts(&tab.window, FEED, &items);
+                }
+                ask(&Request::Asr(AsrAsk::SyncChat { key: key.clone() }));
+            } else {
+                let mut ids: HashSet<String> = tab
+                    .messages
+                    .values()
+                    .filter(|m| has_transcribable_media(m))
+                    .map(|m| m.id.clone())
+                    .collect();
+                ids.extend(tab.transcripts.keys().cloned());
+                let list: Vec<String> = ids.into_iter().collect();
+                if !list.is_empty() {
+                    conv::clear_transcripts(&tab.window, FEED, &list);
+                }
+            }
+        }
+    }
+
+    /// Applies transcript overlays or clear notifications pushed from the service.
+    pub fn asr_told(&mut self, note: AsrNote) {
+        match note {
+            AsrNote::Overlays { key, items } => {
+                let Some(tab) = self.tabs.get_mut(&key).filter(|tab| !tab.gone) else {
+                    return;
+                };
+                for item in &items {
+                    tab.transcripts.insert(item.message.clone(), item.clone());
+                }
+                if self.asr_enabled && !items.is_empty() {
+                    let api: Vec<conv::MessageTranscript> =
+                        items.into_iter().map(TranscriptOverlay::into_api).collect();
+                    conv::transcripts(&tab.window, FEED, &api);
+                }
+            }
+            AsrNote::Clear { key, messages } => {
+                let Some(tab) = self.tabs.get_mut(&key).filter(|tab| !tab.gone) else {
+                    return;
+                };
+                let to_clear = if messages.is_empty() {
+                    let ids: Vec<String> = tab.transcripts.keys().cloned().collect();
+                    tab.transcripts.clear();
+                    ids
+                } else {
+                    for id in &messages {
+                        tab.transcripts.remove(id);
+                    }
+                    messages
+                };
+                if !to_clear.is_empty() {
+                    conv::clear_transcripts(&tab.window, FEED, &to_clear);
+                }
+            }
         }
     }
 
@@ -782,6 +868,7 @@ impl Tabs {
                 reply: None,
                 view: None,
                 ad: None,
+                transcripts: HashMap::new(),
             },
         );
         self.render(key);
@@ -897,6 +984,7 @@ impl Tabs {
             return;
         };
         let claude = self.claude_drafts.get(key);
+        let mut transcribable = Vec::new();
         for change in &mut changes {
             match change {
                 // Edit on Claude's card opened the tab (part 6): its text, not the saved draft.
@@ -905,6 +993,9 @@ impl Tabs {
                 }
                 Change::Put(messages) => {
                     for message in messages.iter_mut() {
+                        if has_transcribable_media(message) {
+                            transcribable.push(message.id.clone());
+                        }
                         tab.messages.insert(message.id.clone(), message.clone());
                         let Some(find) = tab.find.as_mut() else {
                             continue;
@@ -923,6 +1014,7 @@ impl Tabs {
                 Change::Remove(ids) => {
                     for id in ids.iter() {
                         tab.messages.remove(id);
+                        tab.transcripts.remove(id);
                         if let Some(find) = tab.find.as_mut() {
                             find.lit.remove(id);
                         }
@@ -930,6 +1022,7 @@ impl Tabs {
                 }
                 Change::Clear => {
                     tab.messages.clear();
+                    tab.transcripts.clear();
                     if let Some(find) = tab.find.as_mut() {
                         find.lit.clear();
                     }
@@ -938,6 +1031,19 @@ impl Tabs {
             }
         }
         conv::update(&tab.window, FEED, changes);
+        if self.asr_enabled && !transcribable.is_empty() {
+            let overlays: Vec<conv::MessageTranscript> = transcribable
+                .iter()
+                .map(|id| {
+                    tab.transcripts
+                        .get(id)
+                        .cloned()
+                        .unwrap_or_else(|| TranscriptOverlay::idle(id))
+                        .into_api()
+                })
+                .collect();
+            conv::transcripts(&tab.window, FEED, &overlays);
+        }
         if !tab.messages.is_empty() {
             self.claude_drafts.remove(key);
         }
@@ -1231,6 +1337,20 @@ impl Tabs {
         let Some(tab) = self.tabs.get(key) else {
             return;
         };
+        if action == TRANSCRIBE_ACTION {
+            if self.asr_enabled
+                && tab
+                    .messages
+                    .get(message)
+                    .is_some_and(has_transcribable_media)
+            {
+                ask(&Request::Asr(AsrAsk::Transcribe {
+                    key: key.clone(),
+                    message: message.to_string(),
+                }));
+            }
+            return;
+        }
         let Some(found) = tab
             .messages
             .get(message)
@@ -2394,6 +2514,20 @@ fn offers(message: &Message, action: &str) -> bool {
         .is_none_or(|actions| actions.iter().any(|offered| offered == action))
 }
 
+/// Whether the message carries a voice message or round video message that supports transcription.
+fn has_transcribable_media(message: &Message) -> bool {
+    message.parts.iter().any(|part| {
+        matches!(
+            part,
+            Part::Voice(_)
+                | Part::Video(flux_plugin_api::conversation::VideoSpec {
+                    kind: VideoKind::Round,
+                    ..
+                })
+        )
+    })
+}
+
 /// The quote over the field for a reply: the author ("You" for the user's own, the person in a
 /// one-to-one chat) and a line of the message.
 /// Claude may be given the chat (part 6: Available to Claude, Reply with Claude): one of the
@@ -2498,6 +2632,7 @@ mod tests {
             reply: None,
             view: None,
             ad: None,
+            transcripts: HashMap::new(),
         }
     }
 

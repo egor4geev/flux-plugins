@@ -480,6 +480,8 @@ pub enum Request {
     },
     /// Encrypted per-chat agent memory dialog & settings actions (experimental, 0.5.0).
     Memory(crate::memory::MemoryAsk),
+    /// Local speech-to-text transcription and model management (experimental, 0.6.0).
+    Asr(crate::asr::AsrAsk),
 }
 
 // --- The chats (part 3) ---
@@ -574,6 +576,13 @@ pub enum Note {
         call: u64,
         answer: crate::claude::Answer,
     },
+    /// The answer to a tool call with RAM-only image attachments (API 0.10, `view_media`).
+    ToolImages {
+        call: u64,
+        answer: crate::claude::Answer,
+        /// Each item is `(media_type, base64_bytes)`.
+        images: Vec<(String, String)>,
+    },
     /// The card of a `send_message` call (part 6): to the window that got the call, which shows
     /// it and acts on the user's choice.
     Card {
@@ -586,6 +595,8 @@ pub enum Note {
     Session(crate::claude::Reply),
     /// Snapshot for the Agent Memory dialog (experimental, 0.5.0).
     Memory(crate::memory::MemoryView),
+    /// Transcript overlay updates for open chat tabs (experimental, 0.6.0).
+    Asr(crate::asr::AsrNote),
 }
 
 /// A row of the list on the left.

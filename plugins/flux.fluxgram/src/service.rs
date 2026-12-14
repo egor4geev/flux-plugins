@@ -30,6 +30,10 @@ use flux_plugin_api::{Event, host, log, notify, secrets, service, storage, timer
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::asr::{
+    self, AsrAsk, AsrHelper, AsrNote, MediaKind, PreparedVisual, TranscribeResult,
+    TranscriptOverlay, TranscriptScope,
+};
 use crate::automations::{Approvals, Bindings, Reach};
 use crate::convert::MediaOptions;
 use crate::model::ChatKey;
@@ -51,6 +55,57 @@ const HEALTHY: Duration = Duration::from_secs(60);
 const WARN_AFTER: u32 = 3;
 /// The cache's size is looked at when a download ends, at most this often.
 const CACHE_CHECK_EVERY: Duration = Duration::from_secs(600);
+/// A pending async media job: downloading a file (if needed), extracting visual frames in RAM,
+/// and/or running local speech recognition in `fluxgram-asr`.
+struct MediaJob {
+    chat: ChatKey,
+    message_id: i64,
+    waiting_file: Option<(String, i64)>,
+    timer: u64,
+    kind: MediaJobKind,
+}
+
+enum MediaJobKind {
+    UiTranscribe {
+        waiting_message: bool,
+        waiting_asr: bool,
+    },
+    Trigger {
+        media_kind: MediaKind,
+        duration: u32,
+        events: Vec<(
+            flux_plugin_api::automation::TriggerEvent,
+            flux_plugin_api::automation::EventScope,
+        )>,
+        want_asr: bool,
+        want_vision: bool,
+        attachment: Option<flux_plugin_api::automation::MediaAttachment>,
+        transcript: Option<String>,
+        waiting_asr: bool,
+    },
+    ToolTranscribe {
+        call: u64,
+        window: Option<u64>,
+        target: crate::claude::Target,
+        duration: u32,
+        waiting_message: bool,
+        waiting_asr: bool,
+    },
+    ToolViewMedia {
+        call: u64,
+        window: Option<u64>,
+        target: crate::claude::Target,
+        media_kind: Option<MediaKind>,
+        duration: u32,
+        caption: String,
+        waiting_message: bool,
+    },
+}
+
+const MEDIA_JOB_TIMEOUT_SECS: u64 = 45;
+const UI_ASR_TIMEOUT_SECS: u64 = 90;
+const UI_ASR_DOWNLOAD_TIMEOUT_SECS: u64 = 360;
+
 /// The cache's limit when the setting has none, in GB.
 const CACHE_LIMIT_GB: u64 = 2;
 
@@ -175,6 +230,8 @@ pub enum Asked {
     Link(crate::links::Ask),
     /// A request of a call of Claude's tools (part 6): its answer goes there.
     Claude(crate::claude::Ask),
+    /// `getMessage` for `transcribe` / `view_media` tool calls (0.6.0).
+    MediaTool(u64),
     /// The helper's render of an animation (`fluxgram.render`): its output.
     Render(String),
     /// The size of an account's cache (`getStorageStatisticsFast`): measured with the
@@ -323,6 +380,11 @@ pub struct Service {
     targets_sent: Option<Vec<AutomationTarget>>,
     /// The approvals of private runs for hidden chats (0.4.0): memory only.
     approvals: Approvals,
+    /// Optional local Russian speech-to-text helper (`fluxgram-asr`, 0.6.0).
+    asr: AsrHelper,
+    /// Pending async media jobs (UI transcription, automation enrichment, `transcribe`/`view_media`).
+    media_jobs: HashMap<u64, MediaJob>,
+    next_media_job: u64,
 }
 
 impl Service {
@@ -353,11 +415,15 @@ impl Service {
             bindings: Bindings::default(),
             targets_sent: None,
             approvals: Approvals::default(),
+            asr: AsrHelper::default(),
+            media_jobs: HashMap::new(),
+            next_media_job: 0,
         }
     }
 
     pub fn activate(&mut self) {
         self.feed.set_media(media_options());
+        asr::refresh_settings_status(None, None);
         self.accounts = storage::get(ACCOUNTS).unwrap_or_default();
         let keys: Vec<String> = self.accounts.iter().map(|a| a.key.clone()).collect();
         self.chats.activate(&keys);
@@ -371,6 +437,7 @@ impl Service {
     /// closes every client, so the databases are left whole.
     pub fn deactivate(&mut self) {
         self.stopping = true;
+        self.asr.stop();
         if let Some(helper) = self.td.helper.take() {
             process::close_stdin(helper);
         }
@@ -378,14 +445,26 @@ impl Service {
 
     pub fn on_event(&mut self, event: Event) {
         match event {
+            Event::ProcessOutput(output) if self.asr.owns_process(output.process) => {
+                self.asr_output(output);
+            }
             Event::ProcessOutput(output) => self.output(output),
+            Event::ProcessExited((id, code)) if self.asr.owns_process(id) => {
+                self.asr_exited(id, code);
+            }
             Event::ProcessExited((id, code)) if Some(id) == self.td.helper => self.exited(code),
             Event::Timer(id) if Some(id) == self.restart => {
                 self.restart = None;
                 self.start_helper();
                 self.publish();
             }
+            Event::Timer(id) if self.asr.owns_timer(id) => {
+                self.asr.timer(id);
+            }
             Event::Timer(id) => {
+                if self.media_job_timer(id) {
+                    return;
+                }
                 let mut cx = Cx {
                     td: &mut self.td,
                     stores: &mut self.stores,
@@ -401,20 +480,9 @@ impl Service {
                 self.sync_filters();
             }
             Event::ToolCalled(call) => {
-                let names = account_names(&self.accounts);
                 // The chats the call's automation was bound to (0.4.0); none for a person's.
                 let grants = flux_plugin_api::tools::call_grants(call.id);
-                let mut cx = Cx {
-                    td: &mut self.td,
-                    stores: &mut self.stores,
-                };
-                self.tools.call(
-                    &mut cx,
-                    &self.chats,
-                    &names,
-                    None,
-                    (call.id, &call.tool, &call.arguments, grants),
-                );
+                self.call_tool(None, call.id, &call.tool, &call.arguments, grants);
                 self.flush();
             }
             // A private run's approval (0.4.0): a card in its hidden chat; another one waits for
@@ -429,7 +497,10 @@ impl Service {
                     self.flush();
                 }
             }
-            Event::ToolCancelled(call) => self.tools.cancel(call),
+            Event::ToolCancelled(call) => {
+                self.tools.cancel(call);
+                self.cancel_media_tool(call);
+            }
             Event::ToolConfirmed((call, choice)) => {
                 self.tool_confirmed(call, choice);
                 self.flush();
@@ -437,6 +508,9 @@ impl Service {
             Event::SettingsChanged => {
                 self.feed.set_media(media_options());
                 self.panels.set_media(&self.feed.media);
+                if !self.asr.is_downloading() {
+                    asr::refresh_settings_status(None, None);
+                }
                 // A lower limit applies at once.
                 self.cache_checked.clear();
                 let keys: Vec<String> = self.stores.keys().cloned().collect();
@@ -571,6 +645,7 @@ impl Service {
     /// The account is gone (signed out): its store, list and feeds go.
     fn account_gone(&mut self, key: &str) {
         self.tools.fail(Some(key));
+        self.fail_media_jobs(Some(key));
         self.stores.remove(key);
         self.filters.remove(key);
         self.chats.account_gone(key);
@@ -646,6 +721,7 @@ impl Service {
         self.td.asked.clear();
         // Claude's calls in progress won't get TDLib's answers: they end now.
         self.tools.fail(None);
+        self.fail_media_jobs(None);
         // The closing clients' folders are left: no TDLib holds them now.
         for key in std::mem::take(&mut self.discarded) {
             remove_folder(&key);
@@ -753,6 +829,11 @@ impl Service {
             }
             "updateFile" => {
                 self.file(&client, &value["file"]);
+                if let Some(path) = crate::model::downloaded(&value["file"])
+                    && let Some(file_id) = value["file"]["id"].as_i64()
+                {
+                    self.on_file_downloaded(&client, file_id, &path);
+                }
                 if value["file"]["local"]["is_downloading_completed"] == true {
                     self.check_cache(&client);
                 }
@@ -821,8 +902,13 @@ impl Service {
     /// Emits the automation events of a new message with the scope its chat allows (0.4.0): a
     /// hidden chat kept since the phrase's entry — private, to flows bound to its handle; a chat
     /// available to agents — open; another chat of the list — to flows bound to it.
-    fn emit_message_triggers(&self, account: &str, message: &Value) {
+    /// When local transcription or visual media inspection is enabled (0.6.0), enriches voice,
+    /// round video, and photo triggers asynchronously with a safety timeout so events never drop.
+    fn emit_message_triggers(&mut self, account: &str, message: &Value) {
         let Some(chat_id) = message["chat_id"].as_i64() else {
+            return;
+        };
+        let Some(msg_id) = message["id"].as_i64().filter(|&id| id != 0) else {
             return;
         };
         let chat_key = ChatKey::new(account, chat_id);
@@ -840,7 +926,7 @@ impl Service {
             .iter()
             .find(|a| a.key == account)
             .and_then(|a| a.username.as_deref());
-        let events = crate::claude::message_triggers(
+        let mut events = crate::claude::message_triggers(
             store,
             &chat_key,
             username,
@@ -849,10 +935,82 @@ impl Service {
             &reach,
             &HostWords,
         );
-        for (event, scope) in events {
-            if let Err(err) = automation::emit_scoped(&event, scope) {
-                log::warn(&format!("Couldn't emit automation trigger: {err}"));
-            }
+        if events.is_empty() {
+            return;
+        }
+        let media = asr::extract_media(store, message);
+        let Some(source) = media.filter(|m| m.kind.trigger_kind().is_some()) else {
+            emit_trigger_batch(&events, None);
+            return;
+        };
+        let trigger_kind = source.kind.trigger_kind();
+        let all_self = events.iter().all(|(e, _)| e.self_echo);
+        let cached = source
+            .kind
+            .is_audio()
+            .then(|| self.cached_transcript(&chat_key, msg_id))
+            .flatten();
+        let want_asr = !all_self
+            && source.kind.is_audio()
+            && cached.is_none()
+            && asr::auto_asr_enabled()
+            && asr::models_ready_on_disk();
+        let want_vision = !all_self
+            && matches!(source.kind, MediaKind::VideoNote | MediaKind::Photo)
+            && asr::vision_enabled();
+
+        if !want_asr && !want_vision {
+            asr::enrich_trigger_events(&mut events, trigger_kind, cached.as_deref());
+            emit_trigger_batch(&events, None);
+            return;
+        }
+
+        // Fast path: file already downloaded and only vision needed (no async ASR wait).
+        if let Some(path) = &source.path
+            && !want_asr
+        {
+            let attachment = match asr::prepare_visual(source.kind, path, source.duration) {
+                Ok(v) => Some(v.into_trigger_attachment()),
+                Err(err) => {
+                    log::warn(&format!("Couldn't prepare visual attachment: {err}"));
+                    None
+                }
+            };
+            asr::enrich_trigger_events(&mut events, trigger_kind, cached.as_deref());
+            emit_trigger_batch(&events, attachment.as_ref());
+            return;
+        }
+
+        let job_id = self.next_job_id();
+        let timer = timers::after(Duration::from_secs(MEDIA_JOB_TIMEOUT_SECS));
+        let waiting_file = source
+            .path
+            .is_none()
+            .then(|| (account.to_string(), source.file_id));
+        if waiting_file.is_some() {
+            self.download_media_file(account, source.file_id, 20);
+        }
+        self.media_jobs.insert(
+            job_id,
+            MediaJob {
+                chat: chat_key,
+                message_id: msg_id,
+                waiting_file,
+                timer,
+                kind: MediaJobKind::Trigger {
+                    media_kind: source.kind,
+                    duration: source.duration,
+                    events,
+                    want_asr,
+                    want_vision,
+                    attachment: None,
+                    transcript: cached,
+                    waiting_asr: false,
+                },
+            },
+        );
+        if let Some(path) = source.path {
+            self.on_media_file_ready(job_id, &path);
         }
     }
 
@@ -1082,6 +1240,9 @@ impl Service {
             }
             (Asked::Other(what), Some((code, message))) => {
                 log::warn(&format!("{what} of {client}: {code} {message}"));
+            }
+            (Asked::MediaTool(job_id), err) => {
+                self.on_media_tool_message(job_id, value, err);
             }
             (Asked::Render(output), _) => {
                 let ok = value["@type"] == "fluxgram.rendered";
@@ -1540,20 +1701,12 @@ impl Service {
                     arguments,
                     grants,
                 } => {
-                    let names = account_names(&self.accounts);
-                    let mut cx = Cx {
-                        td: &mut self.td,
-                        stores: &mut self.stores,
-                    };
-                    self.tools.call(
-                        &mut cx,
-                        &self.chats,
-                        &names,
-                        Some(window),
-                        (call, &tool, &arguments, grants),
-                    );
+                    self.call_tool(Some(window), call, &tool, &arguments, grants);
                 }
-                crate::claude::ClaudeAsk::Cancel { call } => self.tools.cancel(call),
+                crate::claude::ClaudeAsk::Cancel { call } => {
+                    self.tools.cancel(call);
+                    self.cancel_media_tool(call);
+                }
                 // Send on a card: the feed sends it as the field does, if Claude may still write.
                 crate::claude::ClaudeAsk::Confirm { call } => self.execute_confirmed_tool(call),
                 // Reply with Claude: the chat on (its mark shows it), the session's attachment
@@ -1615,8 +1768,19 @@ impl Service {
                 self.chats.request(&mut cx, window, request);
             }
             // The feed's.
-            Request::OpenChat { .. }
-            | Request::CloseChat { .. }
+            Request::OpenChat { key } => {
+                let sync_key = key.clone();
+                let mut cx = Cx {
+                    td: &mut self.td,
+                    stores: &mut self.stores,
+                };
+                self.feed
+                    .request(&mut cx, window, Request::OpenChat { key });
+                if asr::asr_enabled() {
+                    self.sync_chat_overlays(Some(window), &sync_key);
+                }
+            }
+            Request::CloseChat { .. }
             | Request::LoadOlder { .. }
             | Request::LoadNewer { .. }
             | Request::Visible { .. }
@@ -1685,6 +1849,7 @@ impl Service {
             Request::Cancel => self.cancel(),
             Request::SignOut { key } => self.sign_out(&key),
             Request::Memory(ask) => self.memory_request(window, ask),
+            Request::Asr(ask) => self.asr_request(window, ask),
         }
     }
 
@@ -1788,6 +1953,813 @@ impl Service {
                 items,
             }),
         );
+    }
+
+    // --- Local speech-to-text (GigaAM v3) & visual media (0.6.0) ---
+
+    fn next_job_id(&mut self) -> u64 {
+        self.next_media_job += 1;
+        self.next_media_job
+    }
+
+    fn download_media_file(&mut self, account: &str, file_id: i64, priority: i32) {
+        self.td.send(
+            account,
+            json!({"@type": "downloadFile", "file_id": file_id, "priority": priority,
+                "offset": 0, "limit": 0, "synchronous": false}),
+            Asked::Other("downloadFile"),
+        );
+    }
+
+    fn transcript_scope_for(&self, key: &ChatKey, create_local: bool) -> Option<TranscriptScope> {
+        if let Some(handle) = self.chats.handle(key) {
+            let secret = self.chats.hidden_secret()?;
+            return TranscriptScope::hidden(&handle, secret);
+        }
+        let local = if create_local {
+            asr::local_key_get_or_create()?
+        } else {
+            asr::local_key_existing()?
+        };
+        Some(TranscriptScope::regular(key.clone(), local))
+    }
+
+    fn cached_transcript(&self, key: &ChatKey, message_id: i64) -> Option<String> {
+        let scope = self.transcript_scope_for(key, false)?;
+        let store = asr::load_transcripts(&scope);
+        store.get(message_id).map(str::to_string)
+    }
+
+    fn save_transcript(&self, key: &ChatKey, message_id: i64, text: &str) {
+        let text = text.trim();
+        if text.is_empty() {
+            return;
+        }
+        let Some(scope) = self.transcript_scope_for(key, true) else {
+            return;
+        };
+        let mut store = asr::load_transcripts(&scope);
+        store.insert(message_id, text.to_string());
+        asr::save_transcripts(&scope, &store);
+    }
+
+    fn push_overlays(
+        &self,
+        target_window: Option<u64>,
+        key: &ChatKey,
+        items: Vec<TranscriptOverlay>,
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        let note = Note::Asr(AsrNote::Overlays {
+            key: key.clone(),
+            items,
+        });
+        match target_window {
+            Some(window) => {
+                let _ = service::send_json_to(window, &note);
+            }
+            None => {
+                for window in self.feed.windows_for(key) {
+                    let _ = service::send_json_to(window, &note);
+                }
+            }
+        }
+    }
+
+    fn sync_chat_overlays(&self, window: Option<u64>, key: &ChatKey) {
+        let mut overlays: HashMap<String, TranscriptOverlay> = HashMap::new();
+        if let Some(scope) = self.transcript_scope_for(key, false) {
+            let store = asr::load_transcripts(&scope);
+            for (msg_id, text) in store.entries {
+                let id = msg_id.to_string();
+                overlays.insert(id.clone(), TranscriptOverlay::ready(id, text));
+            }
+        }
+        for job in self.media_jobs.values() {
+            if &job.chat == key && matches!(job.kind, MediaJobKind::UiTranscribe { .. }) {
+                let id = job.message_id.to_string();
+                overlays.insert(id.clone(), TranscriptOverlay::pending(id));
+            }
+        }
+        self.push_overlays(window, key, overlays.into_values().collect());
+    }
+
+    fn asr_request(&mut self, window: u64, ask: AsrAsk) {
+        match ask {
+            AsrAsk::DownloadModel => {
+                if let Err(err) = self.asr.start_download(true) {
+                    asr::refresh_settings_status(None, Some(&err));
+                    notify::error(&tr("Couldn't download speech model"), Some(&err));
+                }
+            }
+            AsrAsk::DeleteModel => {
+                if let Err(err) = self.asr.delete_model() {
+                    notify::error(&tr("Couldn't delete speech model"), Some(&err));
+                }
+            }
+            AsrAsk::SyncChat { key } => {
+                if asr::asr_enabled() {
+                    self.sync_chat_overlays(Some(window), &key);
+                }
+            }
+            AsrAsk::Transcribe { key, message } => self.start_ui_transcribe(key, &message),
+        }
+    }
+
+    fn start_ui_transcribe(&mut self, key: ChatKey, message: &str) {
+        if !asr::asr_enabled() {
+            return;
+        }
+        let Ok(msg_id) = message.parse::<i64>() else {
+            return;
+        };
+        if let Some(cached) = self.cached_transcript(&key, msg_id) {
+            self.push_overlays(None, &key, vec![TranscriptOverlay::ready(message, cached)]);
+            return;
+        }
+        let already_running = self.media_jobs.values().any(|job| {
+            job.chat == key
+                && job.message_id == msg_id
+                && matches!(job.kind, MediaJobKind::UiTranscribe { .. })
+        });
+        if already_running {
+            self.push_overlays(None, &key, vec![TranscriptOverlay::pending(message)]);
+            return;
+        }
+        if !self.td.running() {
+            self.push_overlays(
+                None,
+                &key,
+                vec![TranscriptOverlay::failed(
+                    message,
+                    tr("FluxGram isn't connected to Telegram."),
+                )],
+            );
+            return;
+        }
+        self.push_overlays(None, &key, vec![TranscriptOverlay::pending(message)]);
+
+        let timeout_secs = if asr::models_ready_on_disk() {
+            UI_ASR_TIMEOUT_SECS
+        } else {
+            UI_ASR_DOWNLOAD_TIMEOUT_SECS
+        };
+        let job_id = self.next_job_id();
+        let timer = timers::after(Duration::from_secs(timeout_secs));
+        let loaded = self.feed.message(&key, msg_id).cloned();
+        self.media_jobs.insert(
+            job_id,
+            MediaJob {
+                chat: key.clone(),
+                message_id: msg_id,
+                waiting_file: None,
+                timer,
+                kind: MediaJobKind::UiTranscribe {
+                    waiting_message: loaded.is_none(),
+                    waiting_asr: false,
+                },
+            },
+        );
+        match loaded {
+            Some(msg) => self.on_media_tool_message(job_id, &msg, None),
+            None => self.td.send(
+                &key.account,
+                json!({"@type": "getMessage", "chat_id": key.chat, "message_id": msg_id}),
+                Asked::MediaTool(job_id),
+            ),
+        }
+    }
+
+    fn call_tool(
+        &mut self,
+        window: Option<u64>,
+        call: u64,
+        tool: &str,
+        arguments: &str,
+        grants: Vec<String>,
+    ) {
+        if matches!(tool, "transcribe" | "view_media") {
+            self.call_media_tool(window, call, tool, arguments, grants);
+            return;
+        }
+        let names = account_names(&self.accounts);
+        let mut cx = Cx {
+            td: &mut self.td,
+            stores: &mut self.stores,
+        };
+        self.tools.call(
+            &mut cx,
+            &self.chats,
+            &names,
+            window,
+            (call, tool, arguments, grants),
+        );
+    }
+
+    fn call_media_tool(
+        &mut self,
+        window: Option<u64>,
+        call: u64,
+        tool: &str,
+        arguments: &str,
+        grants: Vec<String>,
+    ) {
+        use crate::claude::{Access, Answer, ITEM, OFFLINE, not_available, respond};
+
+        let words = HostWords;
+        let is_transcribe = tool == "transcribe";
+        if is_transcribe && !asr::asr_enabled() {
+            return respond(window, call, Answer::error(asr::ASR_DISABLED_ERROR));
+        }
+        if !is_transcribe && !asr::vision_enabled() {
+            return respond(window, call, Answer::error(asr::VISION_DISABLED_ERROR));
+        }
+        let args = match asr::parse_media_tool_args(arguments) {
+            Ok(args) => args,
+            Err(err) => return respond(window, call, Answer::error(&err)),
+        };
+        let access = Access {
+            chats: &self.chats,
+            grants: &grants,
+        };
+        let Some(target) = access
+            .target(&args.chat)
+            .filter(|t| self.stores.contains_key(&t.key.account))
+        else {
+            return respond(window, call, Answer::error(&not_available(&words.tr(ITEM))));
+        };
+        if is_transcribe && let Some(cached) = self.cached_transcript(&target.key, args.message_id)
+        {
+            let empty = Store::default();
+            let store = self.stores.get(&target.key.account).unwrap_or(&empty);
+            let title = target.title(store, &words);
+            return respond(
+                window,
+                call,
+                Answer {
+                    text: format!(
+                        "Transcript of message [{}] in «{title}»:\n{cached}",
+                        args.message_id
+                    ),
+                    error: false,
+                    summary: Some(words.trf("Transcript «{0}»", &[&title])),
+                    detail: Some(words.tr("cached")),
+                    excerpt: Some(cached),
+                },
+            );
+        }
+        if is_transcribe && !asr::models_ready_on_disk() {
+            return respond(window, call, Answer::error(asr::MODEL_NOT_DOWNLOADED_ERROR));
+        }
+        if !self.td.running() {
+            return respond(window, call, Answer::error(OFFLINE));
+        }
+
+        let job_id = self.next_job_id();
+        let timer = timers::after(Duration::from_secs(MEDIA_JOB_TIMEOUT_SECS));
+        let loaded = self.feed.message(&target.key, args.message_id).cloned();
+        let kind = if is_transcribe {
+            MediaJobKind::ToolTranscribe {
+                call,
+                window,
+                target: target.clone(),
+                duration: 0,
+                waiting_message: loaded.is_none(),
+                waiting_asr: false,
+            }
+        } else {
+            MediaJobKind::ToolViewMedia {
+                call,
+                window,
+                target: target.clone(),
+                media_kind: None,
+                duration: 0,
+                caption: String::new(),
+                waiting_message: loaded.is_none(),
+            }
+        };
+        self.media_jobs.insert(
+            job_id,
+            MediaJob {
+                chat: target.key.clone(),
+                message_id: args.message_id,
+                waiting_file: None,
+                timer,
+                kind,
+            },
+        );
+        match loaded {
+            Some(msg) => self.on_media_tool_message(job_id, &msg, None),
+            None => self.td.send(
+                &target.key.account,
+                json!({"@type": "getMessage", "chat_id": target.key.chat,
+                    "message_id": args.message_id}),
+                Asked::MediaTool(job_id),
+            ),
+        }
+    }
+
+    fn on_media_tool_message(&mut self, job_id: u64, value: &Value, error: Option<(i64, String)>) {
+        let Some(job) = self.media_jobs.get_mut(&job_id) else {
+            return;
+        };
+        match &mut job.kind {
+            MediaJobKind::UiTranscribe {
+                waiting_message, ..
+            }
+            | MediaJobKind::ToolTranscribe {
+                waiting_message, ..
+            }
+            | MediaJobKind::ToolViewMedia {
+                waiting_message, ..
+            } => *waiting_message = false,
+            MediaJobKind::Trigger { .. } => return,
+        }
+        if let Some((_, msg)) = error {
+            let reason = format!(
+                "There's no message [{}] in this chat ({msg}).",
+                job.message_id
+            );
+            self.fail_media_job(job_id, &reason);
+            return;
+        }
+        let account = job.chat.account.clone();
+        let empty = Store::default();
+        let store = self.stores.get(&account).unwrap_or(&empty);
+        let source = asr::extract_media(store, value);
+
+        let want_audio = matches!(
+            job.kind,
+            MediaJobKind::UiTranscribe { .. } | MediaJobKind::ToolTranscribe { .. }
+        );
+        let Some(source) = source else {
+            let reason = if want_audio {
+                format!(
+                    "Message [{}] is not a voice or round video message.",
+                    job.message_id
+                )
+            } else {
+                format!(
+                    "Message [{}] does not contain a photo, round video message, video, or GIF.",
+                    job.message_id
+                )
+            };
+            self.fail_media_job(job_id, &reason);
+            return;
+        };
+        if want_audio && !source.kind.is_audio() {
+            let reason = format!(
+                "Message [{}] is not a voice or round video message.",
+                job.message_id
+            );
+            self.fail_media_job(job_id, &reason);
+            return;
+        }
+        if !want_audio && !source.kind.is_visual() {
+            let reason = format!(
+                "Message [{}] does not contain a photo, round video message, video, or GIF.",
+                job.message_id
+            );
+            self.fail_media_job(job_id, &reason);
+            return;
+        }
+        if !want_audio && source.size_bytes > asr::MAX_VISION_FILE_BYTES {
+            let reason = format!(
+                "This media file is larger than {} MB and cannot be inspected automatically.",
+                asr::MAX_VISION_FILE_BYTES >> 20
+            );
+            self.fail_media_job(job_id, &reason);
+            return;
+        }
+
+        match &mut job.kind {
+            MediaJobKind::ToolTranscribe { duration, .. } => *duration = source.duration,
+            MediaJobKind::ToolViewMedia {
+                media_kind,
+                duration,
+                caption,
+                ..
+            } => {
+                *media_kind = Some(source.kind);
+                *duration = source.duration;
+                *caption = source.caption.clone();
+            }
+            _ => {}
+        }
+
+        match source.path {
+            Some(path) => self.on_media_file_ready(job_id, &path),
+            None => {
+                job.waiting_file = Some((account.clone(), source.file_id));
+                self.download_media_file(&account, source.file_id, 24);
+            }
+        }
+    }
+
+    fn on_file_downloaded(&mut self, account: &str, file_id: i64, path: &str) {
+        let ready_ids: Vec<u64> = self
+            .media_jobs
+            .iter()
+            .filter_map(|(&id, job)| match &job.waiting_file {
+                Some((acc, fid)) if acc == account && *fid == file_id => Some(id),
+                _ => None,
+            })
+            .collect();
+        for job_id in ready_ids {
+            if let Some(job) = self.media_jobs.get_mut(&job_id) {
+                job.waiting_file = None;
+            }
+            self.on_media_file_ready(job_id, path);
+        }
+    }
+
+    fn on_media_file_ready(&mut self, job_id: u64, path: &str) {
+        let Some(job) = self.media_jobs.get_mut(&job_id) else {
+            return;
+        };
+        match &mut job.kind {
+            MediaJobKind::UiTranscribe { waiting_asr, .. } => {
+                match flux_plugin_api::media::decode_audio_16k(path) {
+                    Ok(audio) => {
+                        *waiting_asr = true;
+                        if let Err(err) = self.asr.transcribe(job_id, audio.pcm_le, true) {
+                            self.fail_media_job(job_id, &err);
+                        }
+                    }
+                    Err(err) => {
+                        let msg = format!("Couldn't decode audio: {err}");
+                        self.fail_media_job(job_id, &msg);
+                    }
+                }
+            }
+            MediaJobKind::ToolTranscribe { waiting_asr, .. } => {
+                match flux_plugin_api::media::decode_audio_16k(path) {
+                    Ok(audio) => {
+                        *waiting_asr = true;
+                        if let Err(err) = self.asr.transcribe(job_id, audio.pcm_le, false) {
+                            self.fail_media_job(job_id, &err);
+                        }
+                    }
+                    Err(err) => {
+                        let msg = format!("Couldn't decode audio: {err}");
+                        self.fail_media_job(job_id, &msg);
+                    }
+                }
+            }
+            MediaJobKind::ToolViewMedia { .. } => {
+                let Some(job) = self.media_jobs.remove(&job_id) else {
+                    return;
+                };
+                timers::cancel(job.timer);
+                let MediaJobKind::ToolViewMedia {
+                    call,
+                    window,
+                    target,
+                    media_kind,
+                    duration,
+                    caption,
+                    ..
+                } = job.kind
+                else {
+                    return;
+                };
+                let Some(kind) = media_kind else {
+                    crate::claude::respond(
+                        window,
+                        call,
+                        crate::claude::Answer::error("Unsupported media message."),
+                    );
+                    return;
+                };
+                match asr::prepare_visual(kind, path, duration) {
+                    Ok(visual) => {
+                        let empty = Store::default();
+                        let store = self.stores.get(&target.key.account).unwrap_or(&empty);
+                        let title = target.title(store, &HostWords);
+                        let PreparedVisual {
+                            media_type,
+                            data,
+                            caption: desc,
+                            detail,
+                        } = visual;
+                        let mut text = format!(
+                            "Visual media from message [{}] in «{title}»: {desc}.",
+                            job.message_id
+                        );
+                        if !caption.is_empty() {
+                            text.push_str(&format!("\nCaption: {caption}"));
+                        }
+                        let answer = crate::claude::Answer {
+                            text,
+                            error: false,
+                            summary: Some(HostWords.trf("Media «{0}»", &[&title])),
+                            detail: Some(detail),
+                            excerpt: (!caption.is_empty()).then_some(caption),
+                        };
+                        crate::claude::respond_with_images(
+                            window,
+                            call,
+                            answer,
+                            vec![flux_plugin_api::tools::ToolImage { media_type, data }],
+                        );
+                    }
+                    Err(err) => {
+                        crate::claude::respond(
+                            window,
+                            call,
+                            crate::claude::Answer::error(&format!(
+                                "Couldn't extract visual media: {err}"
+                            )),
+                        );
+                    }
+                }
+            }
+            MediaJobKind::Trigger {
+                media_kind,
+                duration,
+                want_asr,
+                want_vision,
+                attachment,
+                waiting_asr,
+                ..
+            } => {
+                if *want_vision && attachment.is_none() {
+                    match asr::prepare_visual(*media_kind, path, *duration) {
+                        Ok(v) => *attachment = Some(v.into_trigger_attachment()),
+                        Err(err) => {
+                            log::warn(&format!("Couldn't prepare visual attachment: {err}"));
+                        }
+                    }
+                }
+                if *want_asr {
+                    match flux_plugin_api::media::decode_audio_16k(path) {
+                        Ok(audio) => {
+                            *waiting_asr = true;
+                            if let Err(err) = self.asr.transcribe(job_id, audio.pcm_le, false) {
+                                log::warn(&format!("Auto-transcribe skipped: {err}"));
+                                self.finish_trigger_job(job_id, None);
+                            }
+                            return;
+                        }
+                        Err(err) => {
+                            log::warn(&format!("Couldn't decode audio for automation: {err}"));
+                        }
+                    }
+                }
+                self.finish_trigger_job(job_id, None);
+            }
+        }
+    }
+
+    fn asr_output(&mut self, output: ProcessOutput) {
+        let results = self.asr.output(output);
+        self.handle_asr_results(results);
+    }
+
+    fn asr_exited(&mut self, process_id: u64, code: Option<i32>) {
+        let results = self.asr.exited(process_id, code);
+        self.handle_asr_results(results);
+    }
+
+    fn handle_asr_results(&mut self, results: Vec<TranscribeResult>) {
+        for item in results {
+            self.on_transcribe_done(item.job_id, item.result);
+        }
+    }
+
+    fn on_transcribe_done(&mut self, job_id: u64, result: Result<String, String>) {
+        let Some(job) = self.media_jobs.remove(&job_id) else {
+            return;
+        };
+        timers::cancel(job.timer);
+        let msg_str = job.message_id.to_string();
+        match job.kind {
+            MediaJobKind::UiTranscribe { .. } => match result {
+                Ok(text) => {
+                    let trimmed = text.trim();
+                    if trimmed.is_empty() {
+                        self.push_overlays(
+                            None,
+                            &job.chat,
+                            vec![TranscriptOverlay::ready(msg_str, tr("No speech detected"))],
+                        );
+                    } else {
+                        self.save_transcript(&job.chat, job.message_id, trimmed);
+                        self.push_overlays(
+                            None,
+                            &job.chat,
+                            vec![TranscriptOverlay::ready(msg_str, trimmed)],
+                        );
+                    }
+                }
+                Err(err) => {
+                    self.push_overlays(
+                        None,
+                        &job.chat,
+                        vec![TranscriptOverlay::failed(msg_str, err)],
+                    );
+                }
+            },
+            MediaJobKind::Trigger {
+                media_kind,
+                mut events,
+                attachment,
+                transcript,
+                ..
+            } => {
+                let final_text = match result {
+                    Ok(t) if !t.trim().is_empty() => {
+                        let trimmed = t.trim().to_string();
+                        self.save_transcript(&job.chat, job.message_id, &trimmed);
+                        if asr::asr_enabled() {
+                            self.push_overlays(
+                                None,
+                                &job.chat,
+                                vec![TranscriptOverlay::ready(msg_str, &trimmed)],
+                            );
+                        }
+                        Some(trimmed)
+                    }
+                    Ok(_) => transcript,
+                    Err(err) => {
+                        log::warn(&format!("Automation transcription failed: {err}"));
+                        transcript
+                    }
+                };
+                asr::enrich_trigger_events(
+                    &mut events,
+                    media_kind.trigger_kind(),
+                    final_text.as_deref(),
+                );
+                emit_trigger_batch(&events, attachment.as_ref());
+            }
+            MediaJobKind::ToolTranscribe {
+                call,
+                window,
+                target,
+                duration,
+                ..
+            } => match result {
+                Ok(text) => {
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        self.save_transcript(&job.chat, job.message_id, trimmed);
+                        if asr::asr_enabled() {
+                            self.push_overlays(
+                                None,
+                                &job.chat,
+                                vec![TranscriptOverlay::ready(msg_str, trimmed)],
+                            );
+                        }
+                    }
+                    let empty = Store::default();
+                    let store = self.stores.get(&target.key.account).unwrap_or(&empty);
+                    let title = target.title(store, &HostWords);
+                    let spoken = if trimmed.is_empty() {
+                        "(no speech detected)".to_string()
+                    } else {
+                        trimmed.to_string()
+                    };
+                    let detail =
+                        (duration > 0).then(|| crate::claude::duration(i64::from(duration)));
+                    crate::claude::respond(
+                        window,
+                        call,
+                        crate::claude::Answer {
+                            text: format!(
+                                "Transcript of message [{}] in «{title}»:\n{spoken}",
+                                job.message_id
+                            ),
+                            error: false,
+                            summary: Some(HostWords.trf("Transcript «{0}»", &[&title])),
+                            detail,
+                            excerpt: (!trimmed.is_empty()).then(|| trimmed.to_string()),
+                        },
+                    );
+                }
+                Err(err) => {
+                    crate::claude::respond(
+                        window,
+                        call,
+                        crate::claude::Answer::error(&format!(
+                            "Couldn't transcribe message [{}]: {err}",
+                            job.message_id
+                        )),
+                    );
+                }
+            },
+            MediaJobKind::ToolViewMedia { .. } => {}
+        }
+    }
+
+    fn finish_trigger_job(&mut self, job_id: u64, transcript_override: Option<String>) {
+        let Some(job) = self.media_jobs.remove(&job_id) else {
+            return;
+        };
+        timers::cancel(job.timer);
+        let MediaJobKind::Trigger {
+            media_kind,
+            mut events,
+            attachment,
+            transcript,
+            ..
+        } = job.kind
+        else {
+            return;
+        };
+        let final_text = transcript_override.or(transcript);
+        asr::enrich_trigger_events(
+            &mut events,
+            media_kind.trigger_kind(),
+            final_text.as_deref(),
+        );
+        emit_trigger_batch(&events, attachment.as_ref());
+    }
+
+    fn fail_media_job(&mut self, job_id: u64, reason: &str) {
+        let Some(job) = self.media_jobs.remove(&job_id) else {
+            return;
+        };
+        timers::cancel(job.timer);
+        self.asr.cancel_job(job_id);
+        match job.kind {
+            MediaJobKind::UiTranscribe { .. } => {
+                self.push_overlays(
+                    None,
+                    &job.chat,
+                    vec![TranscriptOverlay::failed(
+                        job.message_id.to_string(),
+                        reason,
+                    )],
+                );
+            }
+            MediaJobKind::Trigger {
+                media_kind,
+                mut events,
+                attachment,
+                transcript,
+                ..
+            } => {
+                asr::enrich_trigger_events(
+                    &mut events,
+                    media_kind.trigger_kind(),
+                    transcript.as_deref(),
+                );
+                emit_trigger_batch(&events, attachment.as_ref());
+            }
+            MediaJobKind::ToolTranscribe { call, window, .. }
+            | MediaJobKind::ToolViewMedia { call, window, .. } => {
+                crate::claude::respond(window, call, crate::claude::Answer::error(reason));
+            }
+        }
+    }
+
+    fn media_job_timer(&mut self, timer_id: u64) -> bool {
+        let found = self
+            .media_jobs
+            .iter()
+            .find_map(|(&id, job)| (job.timer == timer_id).then_some(id));
+        let Some(job_id) = found else {
+            return false;
+        };
+        let timeout_msg = tr("Timed out waiting for media");
+        self.fail_media_job(job_id, &timeout_msg);
+        true
+    }
+
+    fn cancel_media_tool(&mut self, call_id: u64) {
+        let found = self
+            .media_jobs
+            .iter()
+            .find_map(|(&id, job)| match job.kind {
+                MediaJobKind::ToolTranscribe { call, .. }
+                | MediaJobKind::ToolViewMedia { call, .. }
+                    if call == call_id =>
+                {
+                    Some(id)
+                }
+                _ => None,
+            });
+        if let Some(job_id) = found
+            && let Some(job) = self.media_jobs.remove(&job_id)
+        {
+            timers::cancel(job.timer);
+            self.asr.cancel_job(job_id);
+        }
+    }
+
+    fn fail_media_jobs(&mut self, account: Option<&str>) {
+        let ids: Vec<u64> = self
+            .media_jobs
+            .iter()
+            .filter(|(_, job)| account.is_none_or(|acc| job.chat.account == acc))
+            .map(|(&id, _)| id)
+            .collect();
+        for id in ids {
+            self.fail_media_job(id, crate::claude::OFFLINE);
+        }
     }
 
     fn add_account(&mut self) {
@@ -2139,6 +3111,27 @@ fn new_key() -> String {
 /// A new database encryption key: 32 random bytes, base64.
 fn database_key() -> String {
     base64::engine::general_purpose::STANDARD.encode(random::<32>())
+}
+
+/// Emits a batch of scoped trigger events, attaching an optional RAM-only image (API 0.10).
+fn emit_trigger_batch(
+    events: &[(
+        flux_plugin_api::automation::TriggerEvent,
+        flux_plugin_api::automation::EventScope,
+    )],
+    attachment: Option<&flux_plugin_api::automation::MediaAttachment>,
+) {
+    for (event, scope) in events {
+        let res = match attachment {
+            Some(att) => {
+                automation::emit_scoped_with_media(event, *scope, std::slice::from_ref(att))
+            }
+            None => automation::emit_scoped(event, *scope),
+        };
+        if let Err(err) = res {
+            log::warn(&format!("Couldn't emit automation trigger: {err}"));
+        }
+    }
 }
 
 #[cfg(test)]

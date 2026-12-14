@@ -32,6 +32,14 @@
     "is_direct": {
       "type": "boolean",
       "description": "A private chat."
+    },
+    "media_kind": {
+      "type": "string",
+      "description": "Kind of media in the message when present: \"voice\", \"video_note\", or \"photo\"."
+    },
+    "transcript": {
+      "type": "string",
+      "description": "Local speech-to-text transcript for voice and round video messages (when local transcription is enabled and the speech model is installed)."
     }
   }
 }

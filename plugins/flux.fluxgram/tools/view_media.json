@@ -1,0 +1,14 @@
+{
+  "type": "object",
+  "properties": {
+    "chat": {
+      "type": "string",
+      "description": "The chat's key from the chats tool (\"<account>:<chat id>\"), or a hidden chat's handle (\"hidden:…\") bound to the automation."
+    },
+    "message_id": {
+      "type": "string",
+      "description": "The [id] of the photo, round video message, video, or GIF to inspect."
+    }
+  },
+  "required": ["chat", "message_id"]
+}

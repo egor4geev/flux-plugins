@@ -5,8 +5,8 @@
 # the windows draw them.
 id = "flux.fluxgram"
 name = "FluxGram"
-version = "0.5.0"
-api = "0.9"
+version = "0.6.0"
+api = "0.10"
 authors = ["Egor Ageev"]
 description = "Unofficial Telegram client: works through the Telegram API. Your chats and groups in Flux — several accounts, only the chats you add."
 repository = "https://github.com/egor4geev/flux-plugins"
@@ -31,6 +31,18 @@ macos-aarch64 = { url = "https://github.com/egor4geev/flux-plugins/releases/down
 macos-x86_64 = { url = "https://github.com/egor4geev/flux-plugins/releases/download/fluxgram-helper-v0.2.0/fluxgram-helper-macos-x86_64.gz", sha256 = "1a45c531a423a506a9ddb062a77c0ef37db6db7695a61502403f8f5a9615096c" }
 windows-x86_64 = { url = "https://github.com/egor4geev/flux-plugins/releases/download/fluxgram-helper-v0.2.0/fluxgram-helper-windows-x86_64.gz", sha256 = "302c9a753ca6bea7c0df275655dfb3b8ad0c755ecca000919f8de1c6a28757cc" }
 windows-aarch64 = { url = "https://github.com/egor4geev/flux-plugins/releases/download/fluxgram-helper-v0.2.0/fluxgram-helper-windows-aarch64.gz", sha256 = "386796b85f3f6e55f2185a3ef3a3bf0312743a4fc7a90d21674d6d1b9000affd" }
+
+# Optional local Russian speech-to-text helper (helpers/fluxgram-asr, Sber GigaAM v3 + Silero VAD).
+# Downloaded lazily only when the user enables local transcription (release fluxgram-asr-v0.1.0;
+# FLUX_DEV_HELPERS still resolves local developer builds).
+[[helpers]]
+name = "fluxgram-asr"
+
+[helpers.platforms]
+macos-aarch64 = { url = "https://github.com/egor4geev/flux-plugins/releases/download/fluxgram-asr-v0.1.0/fluxgram-asr-macos-aarch64.gz", sha256 = "7f2328572738cdf1ea40d7af3e1f85e839de82ff7edc81031def491f3849e006" }
+macos-x86_64 = { url = "https://github.com/egor4geev/flux-plugins/releases/download/fluxgram-asr-v0.1.0/fluxgram-asr-macos-x86_64.gz", sha256 = "a532e0db4b24a91870747b8b62d49fd00a84a66b7c61bfd10300c919babd71f4" }
+windows-x86_64 = { url = "https://github.com/egor4geev/flux-plugins/releases/download/fluxgram-asr-v0.1.0/fluxgram-asr-windows-x86_64.gz", sha256 = "78e2faf016a4093396ed9c134bd482c8993f9e2a82915defd7e2527dbe7675e7" }
+windows-aarch64 = { url = "https://github.com/egor4geev/flux-plugins/releases/download/fluxgram-asr-v0.1.0/fluxgram-asr-windows-aarch64.gz", sha256 = "1f3188c5e7499b697ce9736ca9febb8bef3155c57452ed5f74f27b4e567c4ab6" }
 
 [[commands]]
 id = "add-account"
@@ -182,6 +194,22 @@ schema = "tools/chat_memory_write.json"
 target-arg = "chat"
 foreign-text = false
 
+[[tools]]
+name = "transcribe"
+title = "Transcribe Voice or Video Message"
+description = "Transcribes a Russian voice message or round video message locally on this computer using Sber GigaAM v3 (offline, nothing leaves the device). Works only when the user enabled «Local voice & video-note transcription (GigaAM v3)» in Settings → FluxGram → Experimental and downloaded the speech model. Pass chat = the chat's key or hidden:… handle bound to the automation, and message_id = the [id] of the voice or round video message."
+schema = "tools/transcribe.json"
+target-arg = "chat"
+foreign-text = true
+
+[[tools]]
+name = "view_media"
+title = "View Photo or Video Message"
+description = "Returns a photo or a compact timestamped frame storyboard collage of a round video message, video, or GIF so you can inspect what happens visually (frames are extracted in memory and never saved to disk). Works only when the user enabled «Send video-note frames and photos to agents in automations» in Settings → FluxGram → Experimental. Pass chat = the chat's key or hidden:… handle bound to the automation, and message_id = the [id] of the media message."
+schema = "tools/view_media.json"
+target-arg = "chat"
+foreign-text = true
+
 # Automations (API 0.8; 0.9 — bound chats): a trigger reaches every listening flow for a chat marked
 # "Available to agents", and only the flows bound to it (their filter names it) for another chat of
 # the list or a hidden one — that one by its handle, as a private event (never its key or title),
@@ -322,6 +350,18 @@ title = "Clear All Chat Memory"
 category = "FluxGram"
 palette = false
 
+[[commands]]
+id = "download-asr-model"
+title = "Download Speech Model"
+category = "FluxGram"
+palette = false
+
+[[commands]]
+id = "delete-asr-model"
+title = "Delete Speech Model"
+category = "FluxGram"
+palette = false
+
 [[settings]]
 key = "experimental"
 type = "section"
@@ -340,3 +380,42 @@ key = "clear-chat-memory-button"
 type = "button"
 title = "Clear All Chat Memory"
 command = "clear-chat-memory"
+
+[[settings]]
+key = "experimental-voice-asr"
+type = "bool"
+title = "Local voice & video-note transcription (GigaAM v3)"
+description = "Transcribes Russian voice and round video messages locally on your computer with Sber GigaAM v3 — audio never leaves your device. Adds a Transcribe button under voice and round video messages and unlocks the transcribe tool for agents."
+default = false
+
+[[settings]]
+key = "experimental-voice-asr-auto"
+type = "bool"
+title = "Auto-transcribe incoming messages for agents & automations"
+description = "Automatically transcribes incoming voice and round video messages for automations when local transcription is enabled and the speech model is downloaded."
+default = true
+
+[[settings]]
+key = "asr-model-status"
+type = "status"
+title = ""
+default = "Speech model not downloaded (~260 MB)"
+
+[[settings]]
+key = "download-asr-model-button"
+type = "button"
+title = "Download Speech Model"
+command = "download-asr-model"
+
+[[settings]]
+key = "delete-asr-model-button"
+type = "button"
+title = "Delete Speech Model"
+command = "delete-asr-model"
+
+[[settings]]
+key = "experimental-vision-media"
+type = "bool"
+title = "Send video-note frames and photos to agents in automations"
+description = "Extracts a timestamped storyboard collage from incoming round video messages and attaches incoming photos in memory for automation agents, and unlocks the view_media tool. Frames are never saved to disk."
+default = false

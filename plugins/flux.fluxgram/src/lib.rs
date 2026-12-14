@@ -40,6 +40,7 @@
 //! - [`config`] — FluxGram's app key with Telegram.
 
 mod ads;
+mod asr;
 mod automations;
 mod bots;
 mod chat;
