@@ -1,0 +1,7 @@
+# Flux runs on macOS 12 and later.
+[env]
+MACOSX_DEPLOYMENT_TARGET = "12.0"
+
+# Windows: link C runtime statically (/MT) so no Visual C++ runtime DLLs are required.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]

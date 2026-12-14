@@ -1,0 +1,185 @@
+# Optional local speech-to-text helper (`helpers/fluxgram-asr`): Sber GigaAM v3 + Silero VAD
+# behind JSON lines on stdin/stdout. Built for all four platforms Flux ships on, verified against
+# system-only libraries (macOS 12 minos; Windows static /MT), smoke-tested offline, and gzipped.
+#
+# Push to main publishes `fluxgram-asr-v<version>` once with the four `.gz` files and SHA256SUMS.
+name: ASR Helper
+
+on:
+  pull_request:
+    paths:
+      - "helpers/fluxgram-asr/**"
+      - ".github/workflows/asr-helper.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - "helpers/fluxgram-asr/**"
+      - ".github/workflows/asr-helper.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: asr-helper-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  build:
+    name: fluxgram-asr ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-aarch64
+            runner: macos-latest
+            target: aarch64-apple-darwin
+          - platform: macos-x86_64
+            runner: macos-latest
+            target: x86_64-apple-darwin
+          - platform: windows-x86_64
+            runner: windows-latest
+            target: x86_64-pc-windows-msvc
+          - platform: windows-aarch64
+            runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+        working-directory: helpers/fluxgram-asr
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust
+        run: |
+          if ! command -v rustup >/dev/null; then
+            curl -fsSL -o "$RUNNER_TEMP/rustup-init.exe" \
+              "https://static.rust-lang.org/rustup/dist/aarch64-pc-windows-msvc/rustup-init.exe"
+            "$RUNNER_TEMP/rustup-init.exe" -y --profile minimal --default-toolchain stable
+            echo "$USERPROFILE\\.cargo\\bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup default stable
+          rustup target add ${{ matrix.target }}
+          rustc --version
+
+      - name: Format, lints, unit tests
+        if: matrix.platform == 'macos-aarch64'
+        run: |
+          cargo fmt --check
+          cargo clippy --release --all-targets -- -D warnings
+          cargo test --release
+
+      - name: Build
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Program file
+        run: |
+          exe="target/${{ matrix.target }}/release/fluxgram-asr"
+          if [ -f "$exe.exe" ]; then exe="$exe.exe"; fi
+          ls -l "$exe"
+          echo "EXE=$exe" >> "$GITHUB_ENV"
+
+      - name: Libraries
+        run: |
+          if [ "${{ runner.os }}" = macOS ]; then
+            otool -L "$EXE"
+            otool -l "$EXE" | grep -A4 LC_BUILD_VERSION | grep -E 'minos|sdk'
+            if otool -L "$EXE" | tail -n +2 | grep -vE '^\s*/(usr/lib|System/Library)/'; then
+              echo "::error title=Libraries::fluxgram-asr links a library outside the system"
+              exit 1
+            fi
+            minos=$(otool -l "$EXE" | awk '/LC_BUILD_VERSION/ { b = 1 } b && $1 == "minos" { print $2; exit }')
+            if [ "$minos" != "12.0" ]; then
+              echo "::error title=Deployment target::fluxgram-asr is built for macOS $minos, not 12.0"
+              exit 1
+            fi
+          else
+            vswhere="/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe"
+            dumpbin=$(cygpath -u "$("$vswhere" -latest -products '*' -find 'VC\Tools\MSVC\**\dumpbin.exe' | head -n 1)")
+            "$dumpbin" -nologo -dependents "$EXE" | tee dependents.txt
+            if grep -qiE '(vcruntime|msvcp)[0-9_]*\.dll' dependents.txt; then
+              echo "::error title=C runtime::fluxgram-asr needs the Visual C++ runtime DLLs"
+              exit 1
+            fi
+          fi
+
+      - name: Smoke test
+        run: |
+          run=""
+          if [ "${{ matrix.platform }}" = macos-x86_64 ]; then
+            if ! arch -x86_64 /usr/bin/true 2>/dev/null; then
+              echo "::notice title=Smoke test::no Rosetta on this runner: macos-x86_64 isn't run"
+              exit 0
+            fi
+            run="arch -x86_64"
+          fi
+          printf '%s\n' \
+            '{"id":1,"op":"ping"}' \
+            '{"id":2,"op":"status","dir":"smoke-empty"}' \
+            '{"id":3,"op":"quit"}' \
+            | $run "$EXE" > smoke.out
+          cat smoke.out
+          head -n 1 smoke.out | grep -q '"type":"ready"'
+          sed -n '2p' smoke.out | grep -q '"id":1'
+          sed -n '2p' smoke.out | grep -q '"ok":true'
+          sed -n '3p' smoke.out | grep -q '"id":2'
+          sed -n '3p' smoke.out | grep -q '"ok":true'
+          sed -n '3p' smoke.out | grep -q '"ready":false'
+          sed -n '4p' smoke.out | grep -q '"id":3'
+          sed -n '4p' smoke.out | grep -q '"ok":true'
+
+      - name: Gzip
+        run: |
+          mkdir -p dist
+          gzip -9 -n -c "$EXE" > "dist/fluxgram-asr-${{ matrix.platform }}.gz"
+          ls -l dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fluxgram-asr-${{ matrix.platform }}
+          path: helpers/fluxgram-asr/dist/fluxgram-asr-${{ matrix.platform }}.gz
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: fluxgram-asr-*
+          path: dist
+          merge-multiple: true
+
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' helpers/fluxgram-asr/Cargo.toml | head -n 1)
+          tag="fluxgram-asr-v$version"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "$tag is released already: left as it is"
+            exit 0
+          fi
+          cd dist
+          for platform in macos-aarch64 macos-x86_64 windows-x86_64 windows-aarch64; do
+            test -s "fluxgram-asr-$platform.gz"
+          done
+          sha256sum fluxgram-asr-*.gz > SHA256SUMS
+          cat SHA256SUMS
+          gh release create "$tag" fluxgram-asr-*.gz SHA256SUMS \
+            --target "$GITHUB_SHA" \
+            --title "fluxgram-asr $version" \
+            --notes "Optional local speech-to-text helper for FluxGram: Sber GigaAM v3 (INT8 ONNX) + Silero VAD chunking behind JSON lines (helpers/fluxgram-asr). Downloads ONNX Runtime v1.23.2 and model weights on demand with SHA-256 verification."
