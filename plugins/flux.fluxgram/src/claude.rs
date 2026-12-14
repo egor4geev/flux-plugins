@@ -45,9 +45,10 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use base64::Engine;
 use flux_plugin_api::automation::{EventScope, EventSource, TriggerEvent};
 use flux_plugin_api::system::{self, LocalTime};
-use flux_plugin_api::tools::{self, Confirmation, ToolOutput};
+use flux_plugin_api::tools::{self, Confirmation, ToolImage, ToolOutput};
 use flux_plugin_api::{log, service};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1141,6 +1142,17 @@ pub fn content_text(store: &Store, message: &Value) -> (String, bool) {
 /// `[id] 17 Nov 14:32 Petya Smirnov (reply to [id]) (forwarded from X) (edited): text`; a
 /// service message `[id] 17 Nov 14:32 Anna Smirnova joined`.
 pub fn message_line(store: &Store, message: &Value, clock: Clock) -> String {
+    message_line_with_transcript(store, message, clock, None)
+}
+
+/// Same as [`message_line`], appending an inline local transcript when cached for a voice or
+/// round video message.
+pub fn message_line_with_transcript(
+    store: &Store,
+    message: &Value,
+    clock: Clock,
+    transcript: Option<&str>,
+) -> String {
     let id = message["id"].as_i64().unwrap_or_default();
     let date = message["date"].as_i64().unwrap_or_default();
     let mut line = format!(
@@ -1165,6 +1177,11 @@ pub fn message_line(store: &Store, message: &Value, clock: Clock) -> String {
     }
     line.push_str(": ");
     line.push_str(&text.replace('\n', "\n    "));
+    if let Some(transcript) = transcript.map(str::trim).filter(|t| !t.is_empty()) {
+        line.push_str(" (transcript: «");
+        line.push_str(&transcript.replace('\n', " "));
+        line.push_str("»)");
+    }
     line
 }
 
@@ -1418,12 +1435,25 @@ pub fn read_step(
 }
 
 /// A read page's text for Claude: the header, the messages oldest first, the cursor.
+#[cfg(test)]
 pub fn read_text(
     store: &Store,
     chat: &Target,
     account: Option<&str>,
     reading: &mut Reading,
     clock: Clock,
+) -> (String, Vec<Value>) {
+    read_text_with_transcripts(store, chat, account, reading, clock, None)
+}
+
+/// Same as [`read_text`], surfacing cached local transcripts inline on voice/round-video lines.
+pub fn read_text_with_transcripts(
+    store: &Store,
+    chat: &Target,
+    account: Option<&str>,
+    reading: &mut Reading,
+    clock: Clock,
+    transcripts: Option<&BTreeMap<i64, String>>,
 ) -> (String, Vec<Value>) {
     let page = reading.page();
     let mut text = format!(
@@ -1445,7 +1475,11 @@ pub fn read_text(
         utc_name(clock.offset)
     ));
     for message in &page {
-        text.push_str(&message_line(store, message, clock));
+        let msg_id = message["id"].as_i64().unwrap_or_default();
+        let tr_text = transcripts.and_then(|map| map.get(&msg_id).map(String::as_str));
+        text.push_str(&message_line_with_transcript(
+            store, message, clock, tr_text,
+        ));
         text.push('\n');
     }
     match reading.start {
@@ -1909,7 +1943,17 @@ impl Tools {
                             let empty = Store::default();
                             let store = cx.stores.get(&chat.key.account).unwrap_or(&empty);
                             let account = names.get(&chat.key.account).map(String::as_str);
-                            let (text, page) = read_text(store, chat, account, reading, clock);
+                            let cached_tr = crate::asr::asr_enabled()
+                                .then(|| cached_transcripts_for_target(chats, chat))
+                                .flatten();
+                            let (text, page) = read_text_with_transcripts(
+                                store,
+                                chat,
+                                account,
+                                reading,
+                                clock,
+                                cached_tr.as_ref().map(|s| &s.entries),
+                            );
                             let title = chat.title(store, &words);
                             let (summary, detail, excerpt) =
                                 read_step(store, &title, reading.from, &page, clock, &words);
@@ -2223,7 +2267,23 @@ impl Tools {
 }
 
 /// What Claude is told when TDLib can't be asked.
-const OFFLINE: &str = "FluxGram isn't connected to Telegram right now: try again in a moment.";
+pub const OFFLINE: &str = "FluxGram isn't connected to Telegram right now: try again in a moment.";
+
+/// Loads cached transcripts for `target` when reading chat history (regular or unlocked hidden).
+fn cached_transcripts_for_target(
+    chats: &Chats,
+    target: &Target,
+) -> Option<crate::asr::TranscriptStore> {
+    let scope = match target.handle.as_deref() {
+        Some(handle) => crate::asr::TranscriptScope::hidden(handle, chats.hidden_secret()?)?,
+        None => crate::asr::TranscriptScope::regular(
+            target.key.clone(),
+            crate::asr::local_key_existing()?,
+        ),
+    };
+    let store = crate::asr::load_transcripts(&scope);
+    (!store.entries.is_empty()).then_some(store)
+}
 
 /// The chats available to Claude across the signed-in accounts, in the accounts' order.
 fn available_chats(cx: &Cx, chats: &Chats, names: &HashMap<String, String>) -> Vec<ChatKey> {
@@ -2264,6 +2324,37 @@ pub fn respond(window: Option<u64>, call: u64, answer: Answer) {
             }
         }
         None => tools::respond(call, answer.into_output()),
+    }
+}
+
+/// Same as [`respond`], attaching RAM-only images (API 0.10, `view_media`).
+pub fn respond_with_images(window: Option<u64>, call: u64, answer: Answer, images: Vec<ToolImage>) {
+    if images.is_empty() {
+        return respond(window, call, answer);
+    }
+    match window {
+        Some(window) => {
+            let encoded = images
+                .into_iter()
+                .map(|img| {
+                    (
+                        img.media_type,
+                        base64::engine::general_purpose::STANDARD.encode(&img.data),
+                    )
+                })
+                .collect();
+            if let Err(err) = service::send_json_to(
+                window,
+                &Note::ToolImages {
+                    call,
+                    answer,
+                    images: encoded,
+                },
+            ) {
+                log::warn(&format!("A tool's answer didn't reach its window: {err}"));
+            }
+        }
+        None => tools::respond_with_images(call, answer.into_output(), &images),
     }
 }
 
