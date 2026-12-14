@@ -478,6 +478,8 @@ pub enum Request {
         message: String,
         button: String,
     },
+    /// Encrypted per-chat agent memory dialog & settings actions (experimental, 0.5.0).
+    Memory(crate::memory::MemoryAsk),
 }
 
 // --- The chats (part 3) ---
@@ -582,6 +584,8 @@ pub enum Note {
     ClaudeDraft(crate::claude::Card),
     /// Reply with Claude (part 6): the session the window that asked opens.
     Session(crate::claude::Reply),
+    /// Snapshot for the Agent Memory dialog (experimental, 0.5.0).
+    Memory(crate::memory::MemoryView),
 }
 
 /// A row of the list on the left.

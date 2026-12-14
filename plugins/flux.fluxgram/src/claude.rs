@@ -55,6 +55,7 @@ use serde_json::{Value, json};
 use crate::automations::{self, Bindings, Reach};
 use crate::chats::Chats;
 use crate::hidden;
+use crate::memory::{self, MemoryScope};
 use crate::model::{ChatKey, Note, Words, unix_now};
 use crate::profile::{When, short_date, size_text};
 use crate::service::{Asked, Cx, HostWords};
@@ -1723,6 +1724,137 @@ impl Tools {
                     }),
                 );
                 self.calls.insert(call, keep(Job::Forward(forwarding)));
+            }
+            "chat_memory_read" => {
+                if !memory::enabled() {
+                    return respond(window, call, Answer::error(memory::DISABLED_ERROR));
+                }
+                let chat = match memory::parse_read_args(arguments) {
+                    Ok(chat) => chat,
+                    Err(err) => return respond(window, call, Answer::error(&err)),
+                };
+                let Some(target) = available(&chat) else {
+                    return respond(window, call, Answer::error(&not_available(&item)));
+                };
+                let scope = match target.handle.as_deref() {
+                    Some(handle) => {
+                        let Some(secret) = chats.hidden_secret() else {
+                            return respond(
+                                window,
+                                call,
+                                Answer::error("Hidden chats are locked in FluxGram."),
+                            );
+                        };
+                        let Some(scope) = MemoryScope::hidden(handle, secret) else {
+                            return respond(
+                                window,
+                                call,
+                                Answer::error("Couldn't open hidden chat encryption key."),
+                            );
+                        };
+                        scope
+                    }
+                    None => match memory::local_key_existing() {
+                        Some(key) => MemoryScope::regular(target.key.clone(), key),
+                        None => {
+                            let empty = Store::default();
+                            let store = cx.stores.get(&target.key.account).unwrap_or(&empty);
+                            let title = target.title(store, &words);
+                            return respond(
+                                window,
+                                call,
+                                Answer {
+                                    text: memory::format_for_agent(&memory::ChatMemory::default()),
+                                    error: false,
+                                    summary: Some(words.trf("Chat memory «{0}»", &[&title])),
+                                    detail: Some("0".into()),
+                                    excerpt: None,
+                                },
+                            );
+                        }
+                    },
+                };
+                let mem = memory::load(&scope);
+                let empty = Store::default();
+                let store = cx.stores.get(&target.key.account).unwrap_or(&empty);
+                let title = target.title(store, &words);
+                respond(
+                    window,
+                    call,
+                    Answer {
+                        text: memory::format_for_agent(&mem),
+                        error: false,
+                        summary: Some(words.trf("Chat memory «{0}»", &[&title])),
+                        detail: Some(mem.items.len().to_string()),
+                        excerpt: None,
+                    },
+                );
+            }
+            "chat_memory_write" => {
+                if !memory::enabled() {
+                    return respond(window, call, Answer::error(memory::DISABLED_ERROR));
+                }
+                let (chat, patch) = match memory::parse_write_args(arguments) {
+                    Ok(parsed) => parsed,
+                    Err(err) => return respond(window, call, Answer::error(&err)),
+                };
+                let Some(target) = available(&chat) else {
+                    return respond(window, call, Answer::error(&not_available(&item)));
+                };
+                let scope = match target.handle.as_deref() {
+                    Some(handle) => {
+                        let Some(secret) = chats.hidden_secret() else {
+                            return respond(
+                                window,
+                                call,
+                                Answer::error("Hidden chats are locked in FluxGram."),
+                            );
+                        };
+                        let Some(scope) = MemoryScope::hidden(handle, secret) else {
+                            return respond(
+                                window,
+                                call,
+                                Answer::error("Couldn't open hidden chat encryption key."),
+                            );
+                        };
+                        scope
+                    }
+                    None => match memory::local_key_get_or_create() {
+                        Some(key) => MemoryScope::regular(target.key.clone(), key),
+                        None => {
+                            return respond(
+                                window,
+                                call,
+                                Answer::error("Couldn't access encrypted memory key."),
+                            );
+                        }
+                    },
+                };
+                let mut mem = memory::load(&scope);
+                let total = match memory::apply_patch(&mut mem, patch, unix_now()) {
+                    Ok(total) => total,
+                    Err(err) => return respond(window, call, Answer::error(&err)),
+                };
+                if let Err(err) = memory::save(&scope, &mem) {
+                    return respond(window, call, Answer::error(&err));
+                }
+                let empty = Store::default();
+                let store = cx.stores.get(&target.key.account).unwrap_or(&empty);
+                let title = target.title(store, &words);
+                respond(
+                    window,
+                    call,
+                    Answer {
+                        text: format!(
+                            "Saved encrypted memory for this chat ({total} item{} total).",
+                            if total == 1 { "" } else { "s" }
+                        ),
+                        error: false,
+                        summary: Some(words.trf("Chat memory updated «{0}»", &[&title])),
+                        detail: Some(total.to_string()),
+                        excerpt: None,
+                    },
+                );
             }
             other => respond(
                 window,

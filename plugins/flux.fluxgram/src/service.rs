@@ -1684,7 +1684,110 @@ impl Service {
             }
             Request::Cancel => self.cancel(),
             Request::SignOut { key } => self.sign_out(&key),
+            Request::Memory(ask) => self.memory_request(window, ask),
         }
+    }
+
+    fn memory_request(&mut self, window: u64, ask: crate::memory::MemoryAsk) {
+        use crate::memory::{self, MemoryAsk, MemoryPatch, UpsertItem};
+        match ask {
+            MemoryAsk::ClearAll => {
+                memory::clear_all();
+            }
+            MemoryAsk::Open { key } => self.send_memory_view(window, &key),
+            MemoryAsk::Add { key, text } => {
+                if let Some(scope) = self.memory_scope_for(&key, true) {
+                    let mut mem = memory::load(&scope);
+                    let now = crate::model::unix_now();
+                    let item_key = memory::next_manual_key(&mem, now);
+                    let patch = MemoryPatch {
+                        clear: false,
+                        remove: Vec::new(),
+                        upsert: vec![UpsertItem {
+                            key: item_key,
+                            text,
+                            date: None,
+                        }],
+                    };
+                    if memory::apply_patch(&mut mem, patch, now).is_ok() {
+                        let _ = memory::save(&scope, &mem);
+                    }
+                }
+                self.send_memory_view(window, &key);
+            }
+            MemoryAsk::Remove { key, item_key } => {
+                if let Some(scope) = self.memory_scope_for(&key, false) {
+                    let mut mem = memory::load(&scope);
+                    let patch = MemoryPatch {
+                        clear: false,
+                        remove: vec![item_key],
+                        upsert: Vec::new(),
+                    };
+                    if memory::apply_patch(&mut mem, patch, crate::model::unix_now()).is_ok() {
+                        let _ = memory::save(&scope, &mem);
+                    }
+                }
+                self.send_memory_view(window, &key);
+            }
+            MemoryAsk::Clear { key } => {
+                if let Some(scope) = self.memory_scope_for(&key, false) {
+                    let _ = memory::save(&scope, &memory::ChatMemory::default());
+                }
+                self.send_memory_view(window, &key);
+            }
+        }
+    }
+
+    fn memory_scope_for(
+        &self,
+        key: &ChatKey,
+        create_local: bool,
+    ) -> Option<crate::memory::MemoryScope> {
+        use crate::memory::{self, MemoryScope};
+        if let Some(handle) = self.chats.handle(key) {
+            let secret = self.chats.hidden_secret()?;
+            return MemoryScope::hidden(&handle, secret);
+        }
+        let local = if create_local {
+            memory::local_key_get_or_create()?
+        } else {
+            memory::local_key_existing()?
+        };
+        Some(MemoryScope::regular(key.clone(), local))
+    }
+
+    fn send_memory_view(&self, window: u64, key: &ChatKey) {
+        use crate::memory::{self, MemoryView};
+        let hidden = self.chats.handle(key).is_some();
+        let title = self
+            .stores
+            .get(&key.account)
+            .and_then(|s| s.chats.get(&key.chat))
+            .map(|c| c.title.clone())
+            .unwrap_or_default();
+        let (locked, items) = if hidden {
+            match self.memory_scope_for(key, false) {
+                Some(scope) => (false, memory::load(&scope).items),
+                None => (true, Vec::new()),
+            }
+        } else {
+            let items = self
+                .memory_scope_for(key, false)
+                .map(|scope| memory::load(&scope).items)
+                .unwrap_or_default();
+            (false, items)
+        };
+        let _ = service::send_json_to(
+            window,
+            &Note::Memory(MemoryView {
+                key: key.clone(),
+                title,
+                hidden,
+                enabled: memory::enabled(),
+                locked,
+                items,
+            }),
+        );
     }
 
     fn add_account(&mut self) {

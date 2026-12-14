@@ -372,6 +372,11 @@ impl Chats {
         self.retained.as_ref()?.handle(&key.account, key.chat)
     }
 
+    /// The hidden list's base64 secret, available from the first phrase entry until Flux quits.
+    pub fn hidden_secret(&self) -> Option<&str> {
+        self.retained.as_ref()?.secret.as_deref()
+    }
+
     /// The hidden chat behind a handle, among those kept for automations.
     pub fn resolve(&self, handle: &str) -> Option<ChatKey> {
         let (account, chat) = self.retained.as_ref()?.resolve(handle)?;

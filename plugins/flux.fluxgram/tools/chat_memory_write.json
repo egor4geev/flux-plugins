@@ -1,0 +1,49 @@
+{
+  "type": "object",
+  "properties": {
+    "chat": {
+      "type": "string",
+      "title": "Chat",
+      "description": "The chat's key from the chats tool (\"<account>:<chat id>\"), or a hidden chat's handle (\"hidden:…\") bound to the automation."
+    },
+    "upsert": {
+      "type": "array",
+      "description": "Facts to save or update (matching an existing key updates that item in place).",
+      "items": {
+        "type": "object",
+        "properties": {
+          "key": {
+            "type": "string",
+            "description": "Short unique identifier for this fact (e.g. \"nails-2026-12-21\", \"coffee-pref\")."
+          },
+          "text": {
+            "type": "string",
+            "description": "Concise fact to remember (at most 500 characters)."
+          },
+          "date": {
+            "type": "string",
+            "description": "Optional relevant date in YYYY-MM-DD format (e.g. \"2026-12-21\")."
+          }
+        },
+        "required": [
+          "key",
+          "text"
+        ]
+      }
+    },
+    "remove": {
+      "type": "array",
+      "description": "Keys of outdated facts to delete from this chat's memory.",
+      "items": {
+        "type": "string"
+      }
+    },
+    "clear": {
+      "type": "boolean",
+      "description": "Set true to clear all saved facts for this chat before applying any upsert."
+    }
+  },
+  "required": [
+    "chat"
+  ]
+}
