@@ -11,6 +11,8 @@ on:
       - "helpers/fluxgram-asr/**"
       - ".github/workflows/asr-helper.yml"
   push:
+    branches:
+      - main
     paths:
       - "helpers/fluxgram-asr/**"
       - ".github/workflows/asr-helper.yml"

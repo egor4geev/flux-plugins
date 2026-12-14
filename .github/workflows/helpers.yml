@@ -13,11 +13,13 @@ name: Helpers
 on:
   pull_request:
     paths:
-      - "helpers/**"
+      - "helpers/fluxgram-helper/**"
       - ".github/workflows/helpers.yml"
   push:
+    branches:
+      - main
     paths:
-      - "helpers/**"
+      - "helpers/fluxgram-helper/**"
       - ".github/workflows/helpers.yml"
   workflow_dispatch:
 
