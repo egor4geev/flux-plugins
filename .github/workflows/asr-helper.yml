@@ -126,9 +126,13 @@ jobs:
             | $run "$EXE" > smoke.out
           cat smoke.out
           head -n 1 smoke.out | grep -q '"type":"ready"'
-          grep -q '"id":1,"ok":true' smoke.out
-          grep -q '"id":2,"ok":true,"ready":false' smoke.out
-          grep -q '"id":3,"ok":true' smoke.out
+          sed -n '2p' smoke.out | grep -q '"id":1'
+          sed -n '2p' smoke.out | grep -q '"ok":true'
+          sed -n '3p' smoke.out | grep -q '"id":2'
+          sed -n '3p' smoke.out | grep -q '"ok":true'
+          sed -n '3p' smoke.out | grep -q '"ready":false'
+          sed -n '4p' smoke.out | grep -q '"id":3'
+          sed -n '4p' smoke.out | grep -q '"ok":true'
 
       - name: Gzip
         run: |
