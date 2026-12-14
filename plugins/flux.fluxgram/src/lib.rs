@@ -51,6 +51,8 @@ mod feed;
 mod hidden;
 mod links;
 mod list;
+mod memory;
+mod memory_view;
 mod model;
 mod panel;
 mod pins;

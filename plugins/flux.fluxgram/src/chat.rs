@@ -155,6 +155,8 @@ pub enum TabGo {
     Opened(ChatKey),
     /// No coding agent is enabled: open Settings → Agents.
     OpenAgentsSettings,
+    /// Open the encrypted Agent Memory dialog for this chat (experimental, 0.5.0).
+    Memory(ChatKey),
 }
 
 /// Messages to forward (part 5): from a chat, in the feed's order, with the bar's quote over the
@@ -680,6 +682,7 @@ impl Tabs {
                 }
                 ask(&Request::Claude(ClaudeAsk::Set { key, on }))
             }
+            "memory" => self.go.push(TabGo::Memory(key)),
             // A bot (part 5): stopped after a question, restarted at once.
             "stop-bot" => self.stop_bot(key),
             "restart-bot" => ask(&Request::BotStart { key, restart: true }),
@@ -2015,6 +2018,10 @@ impl Tabs {
                 "agents"
             };
             items.push(picker::item("claude", &tr("Available to agents")).icon(icon));
+        }
+        // Encrypted agent memory (experimental, 0.5.0): shown when enabled in Settings → FluxGram.
+        if crate::memory::enabled() {
+            items.push(picker::item("memory", &tr("Agent Memory…")).icon("agents"));
         }
         // The folders are plaintext: a hidden chat never goes into one.
         if !tab.hidden {

@@ -29,6 +29,8 @@ use flux_plugin_api::{Event, UiEvent, agent, notify, service, timers, tr, trf};
 use crate::chat::{self, TabGo, Tabs};
 use crate::claude::{Answer, Card, ClaudeAsk};
 use crate::list::{Go, HIDDEN, HIDE, List};
+use crate::memory::{CLEAR_ALL_CMD, DIALOG as MEMORY_DIALOG, MemoryAsk};
+use crate::memory_view::MemoryDialog;
 use crate::model::{
     AccountView, ChatKey, CodeSent, Note, Request, Screen, SignIn, Snapshot, countdown, initials,
     unix_now,
@@ -53,6 +55,8 @@ pub struct Window {
     tabs: Tabs,
     /// The profile dialog.
     profile: ProfileView,
+    /// The Agent Memory dialog (experimental, 0.5.0).
+    memory: MemoryDialog,
     /// The dialog is open in this window.
     dialog: bool,
     /// What is typed into the dialog's fields, by field.
@@ -67,6 +71,8 @@ pub struct Window {
     asked: Option<(u64, String)>,
     /// The Clear Cache question (Settings → FluxGram → Cache), by its id.
     cache_asked: Option<u64>,
+    /// The Clear All Chat Memory question (Settings → FluxGram → Experimental), by its id.
+    memory_clear_asked: Option<u64>,
     /// The views set, by window: an unchanged one isn't set again.
     views: HashMap<&'static str, View>,
     /// Claude's calls passed to the service, not answered yet (part 6).
@@ -84,6 +90,7 @@ impl Window {
             list: List::new(),
             tabs: Tabs::new(),
             profile: ProfileView::new(),
+            memory: MemoryDialog::new(),
             dialog: false,
             typed: HashMap::new(),
             link: None,
@@ -91,6 +98,7 @@ impl Window {
             tick: None,
             asked: None,
             cache_asked: None,
+            memory_clear_asked: None,
             views: HashMap::new(),
             calls: HashSet::new(),
             cards: HashMap::new(),
@@ -124,6 +132,16 @@ impl Window {
                     .cancel(&tr("Cancel"))
                     .send();
                 self.cache_asked = Some(id);
+            }
+            CLEAR_ALL_CMD => {
+                let id = Ask::warning(&tr("Clear all encrypted chat memory?"))
+                    .message(&tr(
+                        "All notes agents saved for your chats and hidden chats will be permanently deleted.",
+                    ))
+                    .danger(&tr("Clear"))
+                    .cancel(&tr("Cancel"))
+                    .send();
+                self.memory_clear_asked = Some(id);
             }
             "open-chat" => {
                 if let Some(key) = argument.and_then(ChatKey::parse) {
@@ -161,7 +179,11 @@ impl Window {
                     let go = self.list.hidden_told(told);
                     self.go(go);
                     // The profile offers Show in List for the hidden chats open here (part 5).
-                    self.profile.set_hidden(self.list.hidden_chats());
+                    let hidden = self.list.hidden_chats();
+                    if hidden.is_empty() {
+                        self.memory.close_if_hidden();
+                    }
+                    self.profile.set_hidden(hidden);
                 }
                 Some(Note::Folders { folders }) => self.list.folders(folders),
                 Some(Note::Copied { link }) => self.tabs.copied(&link),
@@ -231,6 +253,8 @@ impl Window {
                     self.tabs.link_told(told);
                     self.tabs_go();
                 }
+                // Encrypted Agent Memory snapshot (experimental, 0.5.0).
+                Some(Note::Memory(view)) => self.memory.told(view),
                 None => {}
             },
             Event::AgentsChanged => self.refresh_agent(),
@@ -311,6 +335,8 @@ impl Window {
             Event::ToolWindowHidden(window) if window == HIDE => self.list.hide_dialog_closed(),
             Event::ToolWindowShown(window) if window == PROFILE => self.profile.shown(true),
             Event::ToolWindowHidden(window) if window == PROFILE => self.profile.shown(false),
+            Event::ToolWindowShown(window) if window == MEMORY_DIALOG => self.memory.shown(true),
+            Event::ToolWindowHidden(window) if window == MEMORY_DIALOG => self.memory.shown(false),
             Event::ToolWindowShown(window) if window == MAIN => self.list.shown(true),
             Event::ToolWindowHidden(window) if window == MAIN => self.list.shown(false),
             Event::TabClosed(window) => self.tabs.closed(&window),
@@ -327,6 +353,12 @@ impl Window {
                     self.ask(Request::ClearCache);
                 }
             }
+            Event::DialogAnswered((id, answer)) if self.memory_clear_asked == Some(id) => {
+                self.memory_clear_asked = None;
+                if answer == Some(0) {
+                    self.ask(Request::Memory(MemoryAsk::ClearAll));
+                }
+            }
             Event::DialogAnswered((id, answer))
                 if self.asked.as_ref().is_some_and(|a| a.0 == id) =>
             {
@@ -336,7 +368,9 @@ impl Window {
                 }
             }
             Event::DialogAnswered((id, answer)) => {
-                if !self.tabs.dialog_answered(id, answer) {
+                if !self.memory.dialog_answered(id, answer)
+                    && !self.tabs.dialog_answered(id, answer)
+                {
                     self.list.dialog_answered(id, answer);
                 }
             }
@@ -376,6 +410,7 @@ impl Window {
                 }
                 (HIDDEN, event) => self.list.hidden_ui(&input.element, event),
                 (HIDE, event) => self.list.hide_dialog_ui(&input.element, event),
+                (MEMORY_DIALOG, event) => self.memory.ui(&input.element, event),
                 (window, event) if chat::is_tab(window) => {
                     self.tabs.ui(window, &input.element, event);
                     self.tabs_go();
@@ -400,6 +435,7 @@ impl Window {
                 TabGo::Forward(forward) => self.list.forward(forward),
                 TabGo::Opened(key) => self.list.tab_opened(&key),
                 TabGo::OpenAgentsSettings => agents::open_settings(),
+                TabGo::Memory(key) => self.memory.open(&key),
             }
         }
     }

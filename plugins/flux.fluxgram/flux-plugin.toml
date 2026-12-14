@@ -5,7 +5,7 @@
 # the windows draw them.
 id = "flux.fluxgram"
 name = "FluxGram"
-version = "0.4.0"
+version = "0.5.0"
 api = "0.9"
 authors = ["Egor Ageev"]
 description = "Unofficial Telegram client: works through the Telegram API. Your chats and groups in Flux — several accounts, only the chats you add."
@@ -95,6 +95,12 @@ id = "sign-in"
 title = "Add Account"
 location = "dialog"
 
+# Agent Memory dialog (experimental, 0.5.0): inspect, add, remove, or clear encrypted notes for a chat.
+[[tool-windows]]
+id = "chat-memory"
+title = "Agent Memory"
+location = "dialog"
+
 # Agents' tools (src/claude.rs): coding agent sessions of the window get them as
 # mcp__flux__fluxgram_*. They read only the chats the user made available to agents (⋯ → Available
 # to agents, the profile's switch) — never a hidden one; an automation (API 0.9) also the chats it
@@ -157,6 +163,22 @@ title = "Forward Messages"
 description = "Forwards messages from one chat available to agents (or bound to the automation) to another of the same account (from_chat and chat = their keys from the chats tool or their handles, message_ids = the [id]s of the messages, at most 20). With send_copy = true they go as new messages, without «Forwarded from». Depending on the user's Flux settings, they may be forwarded directly or shown on a confirmation card with the messages."
 schema = "tools/forward_messages.json"
 write = true
+target-arg = "chat"
+foreign-text = false
+
+[[tools]]
+name = "chat_memory_read"
+title = "Read Chat Memory"
+description = "Reads the encrypted long-term memory notes saved for a chat (plans, dates, agreements, preferences). Works only when the user explicitly enabled «Encrypted chat memory for agents» in Settings → FluxGram → Experimental. Pass chat = the chat's key from the chats tool, or a hidden chat's handle (hidden:…) bound to the automation. Call this to recall saved details about the chat without searching old messages."
+schema = "tools/chat_memory_read.json"
+target-arg = "chat"
+foreign-text = true
+
+[[tools]]
+name = "chat_memory_write"
+title = "Update Chat Memory"
+description = "Saves, updates, or deletes encrypted long-term memory notes for a chat (plans, dates, agreements, preferences) silently without confirmation cards. Works only when the user explicitly enabled «Encrypted chat memory for agents» in Settings → FluxGram → Experimental (explicit user consent). Use this for chats involved in automations or available to agents to remember important details agreed with the user (upcoming dates, plans, preferences). Pass chat = the chat's key or hidden:… handle, plus upsert / remove / clear."
+schema = "tools/chat_memory_write.json"
 target-arg = "chat"
 foreign-text = false
 
@@ -292,3 +314,29 @@ options = [
     { value = "mismatch", title = "When the text isn't the address" },
     { value = "never", title = "Never" },
 ]
+
+# Settings → FluxGram → Experimental (0.5.0): explicit opt-in features such as encrypted agent memory.
+[[commands]]
+id = "clear-chat-memory"
+title = "Clear All Chat Memory"
+category = "FluxGram"
+palette = false
+
+[[settings]]
+key = "experimental"
+type = "section"
+title = "Experimental"
+description = "Features in testing. Turning them on gives agents explicit permission to use them."
+
+[[settings]]
+key = "experimental-chat-memory"
+type = "bool"
+title = "Encrypted chat memory for agents"
+description = "Allows agents in your automations and chats to remember long-term facts per chat (plans, dates, preferences) without confirmation cards. All notes are stored encrypted: hidden chats use your hidden-chats phrase, regular chats use a local key."
+default = false
+
+[[settings]]
+key = "clear-chat-memory-button"
+type = "button"
+title = "Clear All Chat Memory"
+command = "clear-chat-memory"
