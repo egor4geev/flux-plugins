@@ -368,7 +368,7 @@ impl Store {
                             .as_i64()
                             .unwrap_or(chat.last_read_outbox)
                     }
-                    "updateChatUnreadMentionCount" => {
+                    "updateChatUnreadMentionCount" | "updateMessageMentionRead" => {
                         chat.unread_mentions = count(&value["unread_mention_count"])
                     }
                     "updateChatIsMarkedAsUnread" => {
@@ -1057,6 +1057,14 @@ mod tests {
         );
         let chat = &store.chats[&-1000000001001i64];
         assert_eq!(chat.unread_count, 0);
+        assert_eq!(chat.unread_mentions, 1);
+        assert_eq!(
+            store.apply(&json!({"@type": "updateMessageMentionRead",
+                "chat_id": -1000000001001i64, "message_id": 103, "unread_mention_count": 0})),
+            Touched::Chat(-1000000001001i64)
+        );
+        let chat = &store.chats[&-1000000001001i64];
+        assert_eq!(chat.unread_mentions, 0);
         assert_eq!(chat.last_read_inbox, 103);
         assert_eq!(chat.title, "Backend");
         assert_eq!((chat.order, chat.pinned), (0, false));

@@ -1236,6 +1236,7 @@ pub const KEPT: &[&str] = &[
     "updateChatReadInbox",
     "updateChatReadOutbox",
     "updateChatUnreadMentionCount",
+    "updateMessageMentionRead",
     "updateChatNotificationSettings",
     "updateChatDraftMessage",
     "updateScopeNotificationSettings",
@@ -1565,6 +1566,7 @@ mod tests {
         // Every user's "online" would wake the plugin: it passes only for the chats in a list or
         // open (`fluxgram.chats` takes a person's id as their chat's).
         assert!(KEPT.contains(&"updateUserStatus"));
+        assert!(KEPT.contains(&"updateMessageMentionRead"));
         assert!(!KEPT.contains(&"updateOption"));
         assert!(KEPT.contains(&"updateAuthorizationState"));
         assert!(KEPT.contains(&"updateUser"));

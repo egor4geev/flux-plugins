@@ -523,7 +523,8 @@ fn author(cx: &Context, value: &Value, out: &mut Converted) {
         let id = sender["chat_id"].as_i64().unwrap_or_default();
         let Some(chat) = cx.store.chats.get(&id) else {
             out.missing_chats.push(id);
-            out.message = out.message.clone().author("…", 0, None);
+            let avatar = cx.store.chat_avatar(id);
+            out.message = out.message.clone().author("…", avatar.color, Some(avatar));
             return;
         };
         let avatar = cx.store.chat_avatar(id);

@@ -69,6 +69,7 @@ enum MediaJobKind {
     UiTranscribe {
         waiting_message: bool,
         waiting_asr: bool,
+        should_open: bool,
     },
     Trigger {
         media_kind: MediaKind,
@@ -508,9 +509,7 @@ impl Service {
             Event::SettingsChanged => {
                 self.feed.set_media(media_options());
                 self.panels.set_media(&self.feed.media);
-                if !self.asr.is_downloading() {
-                    asr::refresh_settings_status(None, None);
-                }
+                self.asr.refresh_status();
                 // A lower limit applies at once.
                 self.cache_checked.clear();
                 let keys: Vec<String> = self.stores.keys().cloned().collect();
@@ -556,6 +555,7 @@ impl Service {
     /// A window that has just started (or whose service has): the state, then the lists.
     fn hello(&mut self, window: u64) {
         self.touch_window(window);
+        self.asr.refresh_status();
         let _ = service::send_json_to(window, &Note::State(self.snapshot()));
         let mut cx = Cx {
             td: &mut self.td,
@@ -2077,6 +2077,7 @@ impl Service {
         };
         if let Some(cached) = self.cached_transcript(&key, msg_id) {
             self.push_overlays(None, &key, vec![TranscriptOverlay::ready(message, cached)]);
+            self.mark_media_opened(&key, msg_id);
             return;
         }
         let already_running = self.media_jobs.values().any(|job| {
@@ -2119,6 +2120,7 @@ impl Service {
                 kind: MediaJobKind::UiTranscribe {
                     waiting_message: loaded.is_none(),
                     waiting_asr: false,
+                    should_open: false,
                 },
             },
         );
@@ -2335,6 +2337,9 @@ impl Service {
         }
 
         match &mut job.kind {
+            MediaJobKind::UiTranscribe { should_open, .. } => {
+                *should_open = message_needs_open(value);
+            }
             MediaJobKind::ToolTranscribe { duration, .. } => *duration = source.duration,
             MediaJobKind::ToolViewMedia {
                 media_kind,
@@ -2536,7 +2541,7 @@ impl Service {
         timers::cancel(job.timer);
         let msg_str = job.message_id.to_string();
         match job.kind {
-            MediaJobKind::UiTranscribe { .. } => match result {
+            MediaJobKind::UiTranscribe { should_open, .. } => match result {
                 Ok(text) => {
                     let trimmed = text.trim();
                     if trimmed.is_empty() {
@@ -2552,6 +2557,9 @@ impl Service {
                             &job.chat,
                             vec![TranscriptOverlay::ready(msg_str, trimmed)],
                         );
+                    }
+                    if should_open {
+                        self.mark_media_opened(&job.chat, job.message_id);
                     }
                 }
                 Err(err) => {
@@ -2652,6 +2660,28 @@ impl Service {
             },
             MediaJobKind::ToolViewMedia { .. } => {}
         }
+    }
+
+    fn mark_media_opened(&mut self, key: &ChatKey, message_id: i64) {
+        if self
+            .feed
+            .message(key, message_id)
+            .is_some_and(|message| !message_needs_open(message))
+        {
+            return;
+        }
+        self.td.send(
+            &key.account,
+            json!({
+                "@type": "openMessageContent",
+                "chat_id": key.chat,
+                "message_id": message_id,
+            }),
+            Asked::Feed(feed::Ask::Done {
+                what: "openMessageContent",
+                told: None,
+            }),
+        );
     }
 
     fn finish_trigger_job(&mut self, job_id: u64, transcript_override: Option<String>) {
@@ -3113,6 +3143,20 @@ fn database_key() -> String {
     base64::engine::general_purpose::STANDARD.encode(random::<32>())
 }
 
+/// Whether a TDLib message is an incoming voice or round video message not yet listened to or
+/// viewed (`openMessageContent` clears its unread mark in Telegram).
+fn message_needs_open(message: &Value) -> bool {
+    if message["is_outgoing"].as_bool().unwrap_or(false) {
+        return false;
+    }
+    let content = &message["content"];
+    match content["@type"].as_str().unwrap_or_default() {
+        "messageVoiceNote" => content["is_listened"] == false,
+        "messageVideoNote" => content["is_viewed"] == false,
+        _ => false,
+    }
+}
+
 /// Emits a batch of scoped trigger events, attaching an optional RAM-only image (API 0.10).
 fn emit_trigger_batch(
     events: &[(
@@ -3151,5 +3195,50 @@ mod tests {
         // Large sizes don't overflow.
         let (files, frames) = cache_shares(40 * GB, 20 * GB, 10 * GB).unwrap();
         assert_eq!(files + frames, 10 * GB);
+    }
+
+    #[test]
+    fn message_needs_open_matches_unheard_incoming_voice_and_round_only() {
+        let incoming_voice = json!({
+            "is_outgoing": false,
+            "content": {"@type": "messageVoiceNote", "is_listened": false}
+        });
+        assert!(message_needs_open(&incoming_voice));
+
+        let listened_voice = json!({
+            "is_outgoing": false,
+            "content": {"@type": "messageVoiceNote", "is_listened": true}
+        });
+        assert!(!message_needs_open(&listened_voice));
+
+        let outgoing_voice = json!({
+            "is_outgoing": true,
+            "content": {"@type": "messageVoiceNote", "is_listened": false}
+        });
+        assert!(!message_needs_open(&outgoing_voice));
+
+        let incoming_round = json!({
+            "is_outgoing": false,
+            "content": {"@type": "messageVideoNote", "is_viewed": false}
+        });
+        assert!(message_needs_open(&incoming_round));
+
+        let viewed_round = json!({
+            "is_outgoing": false,
+            "content": {"@type": "messageVideoNote", "is_viewed": true}
+        });
+        assert!(!message_needs_open(&viewed_round));
+
+        let outgoing_round = json!({
+            "is_outgoing": true,
+            "content": {"@type": "messageVideoNote", "is_viewed": false}
+        });
+        assert!(!message_needs_open(&outgoing_round));
+
+        let text = json!({
+            "is_outgoing": false,
+            "content": {"@type": "messageText"}
+        });
+        assert!(!message_needs_open(&text));
     }
 }
