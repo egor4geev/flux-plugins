@@ -80,7 +80,7 @@ pub const ASR_DISABLED_ERROR: &str = "Local speech transcription is turned off. 
 /// Error returned to agents when the model has not been downloaded yet.
 pub const MODEL_NOT_DOWNLOADED_ERROR: &str = "The local Russian speech model is not downloaded \
      yet (~260 MB). Ask the user to click «Download Speech Model» in Settings → FluxGram → \
-     Experimental (or click Transcribe on any voice message).";
+     Experimental (or click →A on any voice message).";
 
 /// Error returned to agents when visual media inspection is disabled.
 pub const VISION_DISABLED_ERROR: &str = "Visual media inspection is turned off. The user can \
@@ -142,30 +142,68 @@ pub fn model_disk_status_in(dir: &Path) -> ModelDiskStatus {
         }
         total += meta.len();
     }
-    let ort_candidates = [
-        "libonnxruntime.dylib",
-        "onnxruntime.dll",
-        "libonnxruntime.so",
-    ];
-    let mut ort_bytes = None;
-    for name in ort_candidates {
-        let file = dir.join(name);
-        let marker = dir.join(format!("{name}.verified"));
-        if let Ok(meta) = std::fs::metadata(&file)
-            && meta.is_file()
-            && meta.len() > 0
-            && marker.is_file()
-        {
-            ort_bytes = Some(meta.len());
-            break;
-        }
-    }
-    match ort_bytes {
+    match find_verified_ort_library(dir) {
         Some(bytes) => ModelDiskStatus::Ready {
             bytes: total + bytes,
         },
         None => ModelDiskStatus::NotDownloaded,
     }
+}
+
+/// Returns true if `name` is an ONNX Runtime shared library filename produced by `fluxgram-asr`
+/// (e.g. `libonnxruntime.1.23.2.dylib`, `libonnxruntime.dylib`, `onnxruntime.dll`,
+/// `libonnxruntime.so`, `libonnxruntime.so.1.23.2`).
+fn is_ort_library_name(name: &str) -> bool {
+    if name.ends_with(".verified") || name.ends_with(".part") || name.ends_with(".extract") {
+        return false;
+    }
+    if name.eq_ignore_ascii_case("onnxruntime.dll") {
+        return true;
+    }
+    if !name.starts_with("libonnxruntime") {
+        return false;
+    }
+    name.ends_with(".dylib") || name.ends_with(".so") || name.contains(".so.")
+}
+
+/// Checks for a verified ONNX Runtime shared library in `dir` — first via known filenames, then
+/// scanning `dir` so version bumps (e.g. `libonnxruntime.1.23.2.dylib`) never break detection.
+fn find_verified_ort_library(dir: &Path) -> Option<u64> {
+    let check_file = |file: &Path| -> Option<u64> {
+        let meta = std::fs::metadata(file).ok()?;
+        if !meta.is_file() || meta.len() == 0 {
+            return None;
+        }
+        let mut marker = file.as_os_str().to_os_string();
+        marker.push(".verified");
+        Path::new(&marker).is_file().then_some(meta.len())
+    };
+
+    let known = [
+        "libonnxruntime.1.23.2.dylib",
+        "onnxruntime.dll",
+        "libonnxruntime.dylib",
+        "libonnxruntime.so",
+    ];
+    for name in known {
+        if let Some(bytes) = check_file(&dir.join(name)) {
+            return Some(bytes);
+        }
+    }
+
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if is_ort_library_name(name)
+            && let Some(bytes) = check_file(&path)
+        {
+            return Some(bytes);
+        }
+    }
+    None
 }
 
 /// Removes downloaded model files directly from `<data>/asr/models` (used when the helper is idle).
@@ -824,8 +862,15 @@ impl AsrHelper {
         self.idle_timer == Some(timer_id)
     }
 
-    pub fn is_downloading(&self) -> bool {
-        self.downloading
+    /// Re-publishes the current speech model status (progress if downloading, else disk state)
+    /// to Settings → FluxGram → Experimental across all open windows.
+    pub fn refresh_status(&self) {
+        let pct = if self.downloading {
+            self.last_pct.or(Some(0))
+        } else {
+            None
+        };
+        refresh_settings_status(pct, None);
     }
 
     /// Gracefully stops the helper on plugin deactivation or idle timeout.
@@ -868,9 +913,17 @@ impl AsrHelper {
         Ok(id)
     }
 
-    /// Starts downloading the GigaAM v3 + Silero VAD + ONNX Runtime bundle (no-op if already running).
+    /// Starts downloading the GigaAM v3 + Silero VAD + ONNX Runtime bundle (no-op if already
+    /// running or already verified on disk).
     pub fn start_download(&mut self, notify_user: bool) -> Result<(), String> {
         if self.downloading {
+            return Ok(());
+        }
+        if models_ready_on_disk() {
+            refresh_settings_status(None, None);
+            if notify_user {
+                notify::info(&tr("Russian speech model ready"));
+            }
             return Ok(());
         }
         let id = self.send_op(build_download_request(&models_dir()))?;
@@ -1316,5 +1369,59 @@ mod tests {
         });
         assert_eq!(parse_progress_pct(&prog), Some(50));
         assert_eq!(parse_progress_pct(&json!({"id": 1, "ok": true})), None);
+    }
+
+    #[test]
+    fn model_disk_status_recognizes_versioned_macos_dylib_and_windows_dll() {
+        let base =
+            std::env::temp_dir().join(format!("fluxgram-asr-status-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+
+        let write_verified = |dir: &Path, name: &str, bytes: &[u8]| {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join(name), bytes).unwrap();
+            std::fs::write(dir.join(format!("{name}.verified")), "tag:len").unwrap();
+        };
+
+        // macOS versioned library (`libonnxruntime.1.23.2.dylib`) — exact filename `fluxgram-asr` extracts.
+        let mac = base.join("mac");
+        write_verified(&mac, "v3_e2e_ctc.int8.onnx", b"model");
+        write_verified(&mac, "v3_e2e_ctc_vocab.txt", b"vocab");
+        write_verified(&mac, "silero_vad_16k_op15.onnx", b"vad");
+        assert_eq!(model_disk_status_in(&mac), ModelDiskStatus::NotDownloaded);
+
+        write_verified(&mac, "libonnxruntime.1.23.2.dylib", b"ort-mac");
+        assert_eq!(
+            model_disk_status_in(&mac),
+            ModelDiskStatus::Ready {
+                bytes: (b"model".len() + b"vocab".len() + b"vad".len() + b"ort-mac".len()) as u64,
+            }
+        );
+
+        // Future versioned ORT library detected via directory scan.
+        let future = base.join("future");
+        write_verified(&future, "v3_e2e_ctc.int8.onnx", b"m");
+        write_verified(&future, "v3_e2e_ctc_vocab.txt", b"v");
+        write_verified(&future, "silero_vad_16k_op15.onnx", b"d");
+        write_verified(&future, "libonnxruntime.1.99.0.dylib", b"ort");
+        assert_eq!(
+            model_disk_status_in(&future),
+            ModelDiskStatus::Ready { bytes: 6 }
+        );
+
+        // Windows DLL without `.verified` marker stays NotDownloaded until verified.
+        let win = base.join("win");
+        write_verified(&win, "v3_e2e_ctc.int8.onnx", b"m");
+        write_verified(&win, "v3_e2e_ctc_vocab.txt", b"v");
+        write_verified(&win, "silero_vad_16k_op15.onnx", b"d");
+        std::fs::write(win.join("onnxruntime.dll"), b"dll").unwrap();
+        assert_eq!(model_disk_status_in(&win), ModelDiskStatus::NotDownloaded);
+        std::fs::write(win.join("onnxruntime.dll.verified"), "tag:3").unwrap();
+        assert_eq!(
+            model_disk_status_in(&win),
+            ModelDiskStatus::Ready { bytes: 6 }
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -597,7 +597,7 @@
 
 # Local speech-to-text (GigaAM v3) and visual media for agents (0.6.0)
 "Local voice & video-note transcription (GigaAM v3)" = "Локальная расшифровка голосовых и видеокружков (GigaAM v3)"
-"Transcribes Russian voice and round video messages locally on your computer with Sber GigaAM v3 — audio never leaves your device. Adds a Transcribe button under voice and round video messages and unlocks the transcribe tool for agents." = "Расшифровывает голосовые сообщения и видеокружки на русском локально на вашем компьютере моделью Sber GigaAM v3 — аудио не покидает устройство. Добавляет кнопку «Расшифровать» под голосовыми и кружками и открывает инструмент transcribe для агентов."
+"Transcribes Russian voice and round video messages locally on your computer with Sber GigaAM v3 — audio never leaves your device. Adds a →A button on voice and round video messages and unlocks the transcribe tool for agents." = "Расшифровывает голосовые сообщения и видеокружки на русском локально на вашем компьютере моделью Sber GigaAM v3 — аудио не покидает устройство. Добавляет кнопку →A на голосовых и кружках и открывает инструмент transcribe для агентов."
 "Auto-transcribe incoming messages for agents & automations" = "Авторасшифровка входящих сообщений для агентов и автоматизаций"
 "Automatically transcribes incoming voice and round video messages for automations when local transcription is enabled and the speech model is downloaded." = "Автоматически расшифровывает входящие голосовые сообщения и видеокружки для автоматизаций, когда локальная расшифровка включена и модель скачана."
 "Speech model not downloaded (~260 MB)" = "Модель речи не скачана (~260 МБ)"

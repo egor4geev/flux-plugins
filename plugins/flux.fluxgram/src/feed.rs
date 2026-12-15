@@ -1159,6 +1159,20 @@ impl Feed {
                     open.dirty.insert(message_id);
                 }
             }
+            "updateMessageMentionRead" => {
+                if let Some(message) = open.raw.get_mut(&message_id) {
+                    message["contains_unread_mention"] = json!(false);
+                }
+            }
+            "updateChatUnreadMentionCount" => {
+                if update["unread_mention_count"].as_u64() == Some(0) {
+                    for message in open.raw.values_mut() {
+                        if message["contains_unread_mention"] == true {
+                            message["contains_unread_mention"] = json!(false);
+                        }
+                    }
+                }
+            }
             "updateMessageInteractionInfo" => {
                 if let Some(message) = open.raw.get_mut(&message_id) {
                     message["interaction_info"] = update["interaction_info"].clone();
@@ -2448,26 +2462,19 @@ impl Feed {
         let Some(store) = cx.stores.get(&key.account) else {
             return;
         };
-        let read = store
+        let (read, has_unread_mentions) = store
             .chats
             .get(&key.chat)
-            .map_or(i64::MAX, |chat| chat.last_read_inbox);
+            .map_or((i64::MAX, false), |chat| {
+                (chat.last_read_inbox, chat.unread_mentions > 0)
+            });
         // An album on screen: every item of it (the later ones are past `last`).
         let seen: BTreeSet<i64> = open
             .raw
             .range(first..=last)
             .flat_map(|(id, _)| open.items_of(*id))
             .collect();
-        let unread: Vec<i64> = seen
-            .into_iter()
-            .filter(|id| {
-                *id > read
-                    && open
-                        .raw
-                        .get(id)
-                        .is_some_and(|message| message["is_outgoing"] != true)
-            })
-            .collect();
+        let unread = unread_to_view(open, &seen, read, has_unread_mentions);
         // The pictures on screen (the newest first), then the photos' full sizes.
         let shown: Vec<&Converted> = open
             .raw
@@ -3431,6 +3438,26 @@ impl Feed {
             }
         }
     }
+}
+
+/// Messages currently visible that still need `viewMessages`: incoming messages newer than
+/// `last_read_inbox`, plus any visible message carrying an unread mention even when a newer
+/// message was already read (`id <= last_read_inbox`).
+fn unread_to_view(
+    open: &Open,
+    seen: &BTreeSet<i64>,
+    last_read_inbox: i64,
+    has_unread_mentions: bool,
+) -> Vec<i64> {
+    seen.iter()
+        .copied()
+        .filter(|id| {
+            open.raw.get(id).is_some_and(|message| {
+                (*id > last_read_inbox && message["is_outgoing"] != true)
+                    || (has_unread_mentions && message["contains_unread_mention"] == true)
+            })
+        })
+        .collect()
 }
 
 /// Marks a chat as read — every message (`viewMessages` of the last one, forced), its mentions
@@ -4401,5 +4428,22 @@ mod tests {
             line(group, &[(103, "a"), (101, "b"), (102, "c")]).unwrap(),
             "Petya and 2 others are typing…"
         );
+    }
+
+    #[test]
+    fn visible_unread_includes_unread_mentions_below_last_read_inbox() {
+        let mut open = loaded();
+        let mut mention = line(50);
+        mention["contains_unread_mention"] = json!(true);
+        open.insert(mention);
+        open.insert(line(60));
+        open.insert(line(70));
+
+        let seen = BTreeSet::from([50, 60, 70]);
+        // Even if messages up to 60 were already marked read, message 50 still carries an unread
+        // mention so `viewMessages` must include it while `has_unread_mentions` is true.
+        assert_eq!(unread_to_view(&open, &seen, 60, true), vec![50, 70]);
+        // Once all mentions are cleared, message 50 is no longer re-sent.
+        assert_eq!(unread_to_view(&open, &seen, 60, false), vec![70]);
     }
 }

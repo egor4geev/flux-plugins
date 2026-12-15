@@ -5,7 +5,7 @@
 # the windows draw them.
 id = "flux.fluxgram"
 name = "FluxGram"
-version = "0.6.0"
+version = "0.6.1"
 api = "0.10"
 authors = ["Egor Ageev"]
 description = "Unofficial Telegram client: works through the Telegram API. Your chats and groups in Flux — several accounts, only the chats you add."
@@ -385,7 +385,7 @@ command = "clear-chat-memory"
 key = "experimental-voice-asr"
 type = "bool"
 title = "Local voice & video-note transcription (GigaAM v3)"
-description = "Transcribes Russian voice and round video messages locally on your computer with Sber GigaAM v3 — audio never leaves your device. Adds a Transcribe button under voice and round video messages and unlocks the transcribe tool for agents."
+description = "Transcribes Russian voice and round video messages locally on your computer with Sber GigaAM v3 — audio never leaves your device. Adds a →A button on voice and round video messages and unlocks the transcribe tool for agents."
 default = false
 
 [[settings]]
