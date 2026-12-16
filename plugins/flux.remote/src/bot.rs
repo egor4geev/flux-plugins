@@ -34,8 +34,8 @@ use std::collections::BTreeMap;
 use flux_plugin_api::agents::AgentInfo;
 use flux_plugin_api::automation::{ApprovalItem, FlowNotice};
 use flux_plugin_api::remote::{
-    AgentRegion, Request, Session, Steps, SystemEvent, SystemState, TextUpdate, TurnSummary,
-    UsageLimits,
+    AgentImage, AgentRegion, Request, Session, Steps, SystemEvent, SystemState, TextUpdate,
+    TurnSummary, UsageLimits,
 };
 use flux_plugin_api::settings::Tone;
 use serde_json::Value;
@@ -57,6 +57,8 @@ pub enum ClaudeEvent {
     Session(Session),
     Gone(String),
     Text(TextUpdate),
+    /// Generated images from a completed step (API 0.11).
+    Images(String, Vec<AgentImage>),
     Steps(String, Steps),
     Request(String, Request),
     Resolved(String, String),
@@ -88,6 +90,9 @@ pub fn display_name(id: &str) -> String {
     } else {
         id
     };
+    if id.eq_ignore_ascii_case("chatgpt") {
+        return "ChatGPT".into();
+    }
     let mut chars = id.chars();
     chars
         .next()
@@ -444,6 +449,9 @@ impl Bot {
                 awake::update(self, host);
             }
             ClaudeEvent::Text(update) => conversation::on_text(self, host, &update),
+            ClaudeEvent::Images(session, images) => {
+                conversation::on_images(self, host, &session, &images)
+            }
             ClaudeEvent::Steps(session, steps) => {
                 conversation::on_steps(self, host, &session, &steps)
             }

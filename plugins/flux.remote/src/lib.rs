@@ -105,6 +105,7 @@ fn service_event(bot: &mut Bot, host: &mut SdkHost, event: Event) {
         Event::AgentSession(session) => ClaudeEvent::Session(session),
         Event::AgentSessionGone(session) => ClaudeEvent::Gone(session),
         Event::AgentText(update) => ClaudeEvent::Text(update),
+        Event::AgentImages((session, images)) => ClaudeEvent::Images(session, images),
         Event::AgentSteps((session, steps)) => ClaudeEvent::Steps(session, steps),
         Event::AgentRequest((session, request)) => ClaudeEvent::Request(session, request),
         Event::AgentResolved((session, request)) => ClaudeEvent::Resolved(session, request),

@@ -374,23 +374,36 @@ fn markup(keyboard: &Keyboard) -> Value {
 /// The colors Telegram allows for a topic's icon.
 pub const COLORS: [i64; 6] = [0x6FB9F0, 0xFFD67E, 0xCB86DB, 0x8EEE98, 0xFF93B2, 0xFB6F5F];
 
-/// A call: the method and its parameters, and the file it uploads.
+/// A call: the method and its parameters, and any files it uploads.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Call {
     pub method: &'static str,
     pub params: Value,
-    /// A file: the call goes as `multipart/form-data` ([`multipart`]) instead of JSON.
-    pub upload: Option<Upload>,
+    /// Files to upload: when non-empty, the call goes as `multipart/form-data` ([`multipart`])
+    /// instead of JSON.
+    pub uploads: Vec<Upload>,
 }
 
-/// A file a call uploads (`sendDocument`).
+/// A file a call uploads (`sendDocument`, `sendPhoto`, `sendMediaGroup`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Upload {
-    /// The parameter that carries it: "document".
-    pub field: &'static str,
-    /// The file's name as the chat shows it.
+    /// The multipart field name (`"document"`, `"photo"`, `"photo0"`, …).
+    pub field: String,
+    /// The file's name as Telegram shows it.
     pub name: String,
+    /// MIME content type for the file part.
+    pub content_type: String,
     pub bytes: Vec<u8>,
+}
+
+/// One photo prepared for [`send_photo`] or [`send_media_group`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct PhotoUpload {
+    pub name: String,
+    pub content_type: String,
+    pub bytes: Vec<u8>,
+    /// Optional HTML-escaped caption (already cut to Telegram's 1024-character limit).
+    pub caption_html: Option<String>,
 }
 
 impl Call {
@@ -398,7 +411,7 @@ impl Call {
         Call {
             method,
             params,
-            upload: None,
+            uploads: Vec::new(),
         }
     }
 
@@ -451,24 +464,78 @@ pub fn send_document(
     bytes: Vec<u8>,
     caption: &str,
 ) -> Call {
-    let mut call = Call::new(
-        "sendDocument",
-        json!({ "chat_id": chat, "caption": caption, "parse_mode": "HTML" }),
-    )
-    .in_thread(thread);
-    call.upload = Some(Upload {
-        field: "document",
+    let mut call = Call::new("sendDocument", json!({ "chat_id": chat })).in_thread(thread);
+    if !caption.is_empty() {
+        call = call
+            .with("caption", json!(caption))
+            .with("parse_mode", json!("HTML"));
+    }
+    call.uploads.push(Upload {
+        field: "document".into(),
         name: name.into(),
+        content_type: "application/octet-stream".into(),
         bytes,
     });
     call
 }
 
-/// A call with a file as `multipart/form-data`: (its content type, its body); none — the call
-/// uploads nothing (it goes as JSON). Each parameter is a field — a string as it is, anything else
-/// as JSON (Telegram reads `reply_markup` so) — and the file is the last one.
+/// A single photo in a topic (`sendPhoto`) with an optional HTML caption: multipart upload.
+pub fn send_photo(chat: i64, thread: Option<i64>, photo: PhotoUpload) -> Call {
+    let mut call = Call::new("sendPhoto", json!({ "chat_id": chat })).in_thread(thread);
+    if let Some(caption) = photo.caption_html.filter(|s| !s.is_empty()) {
+        call = call
+            .with("caption", json!(caption))
+            .with("parse_mode", json!("HTML"));
+    }
+    call.uploads.push(Upload {
+        field: "photo".into(),
+        name: photo.name,
+        content_type: photo.content_type,
+        bytes: photo.bytes,
+    });
+    call
+}
+
+/// An album of 2–10 photos in a topic (`sendMediaGroup`) using `attach://photoN` multipart parts.
+pub fn send_media_group(chat: i64, thread: Option<i64>, photos: Vec<PhotoUpload>) -> Call {
+    let mut media = Vec::with_capacity(photos.len());
+    let mut uploads = Vec::with_capacity(photos.len());
+    for (idx, photo) in photos.into_iter().enumerate() {
+        let field = format!("photo{idx}");
+        let mut item = json!({
+            "type": "photo",
+            "media": format!("attach://{field}"),
+        });
+        if let Some(caption) = photo.caption_html.filter(|s| !s.is_empty())
+            && let Value::Object(map) = &mut item
+        {
+            map.insert("caption".into(), json!(caption));
+            map.insert("parse_mode".into(), json!("HTML"));
+        }
+        media.push(item);
+        uploads.push(Upload {
+            field,
+            name: photo.name,
+            content_type: photo.content_type,
+            bytes: photo.bytes,
+        });
+    }
+    let mut call = Call::new(
+        "sendMediaGroup",
+        json!({ "chat_id": chat, "media": Value::Array(media) }),
+    )
+    .in_thread(thread);
+    call.uploads = uploads;
+    call
+}
+
+/// A call with file uploads as `multipart/form-data`: (its content type, its body); none — the
+/// call uploads nothing (it goes as JSON). Each parameter is a field — a string as it is, anything
+/// else as JSON (Telegram reads `reply_markup` and `media` so) — followed by every uploaded file.
 pub fn multipart(call: &Call, boundary: &str) -> Option<(String, Vec<u8>)> {
-    let upload = call.upload.as_ref()?;
+    if call.uploads.is_empty() {
+        return None;
+    }
     let mut body = Vec::new();
     if let Value::Object(params) = &call.params {
         for (key, value) in params {
@@ -484,16 +551,24 @@ pub fn multipart(call: &Call, boundary: &str) -> Option<(String, Vec<u8>)> {
             );
         }
     }
-    let name = upload.name.replace(['"', '\r', '\n', '\\'], "_");
-    body.extend_from_slice(
-        format!(
-            "--{boundary}\r\nContent-Disposition: form-data; name=\"{}\"; filename=\"{name}\"\r\nContent-Type: application/octet-stream\r\n\r\n",
-            upload.field
-        )
-        .as_bytes(),
-    );
-    body.extend_from_slice(&upload.bytes);
-    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    for upload in &call.uploads {
+        let name = upload.name.replace(['"', '\r', '\n', '\\'], "_");
+        let content_type = if upload.content_type.trim().is_empty() {
+            "application/octet-stream"
+        } else {
+            upload.content_type.as_str()
+        };
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"{}\"; filename=\"{name}\"\r\nContent-Type: {content_type}\r\n\r\n",
+                upload.field
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(&upload.bytes);
+        body.extend_from_slice(b"\r\n");
+    }
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
     Some((format!("multipart/form-data; boundary={boundary}"), body))
 }
 
@@ -739,6 +814,59 @@ mod tests {
         assert!(body.contains("name=\"caption\"\r\n\r\nTurn 2\r\n"));
         assert!(body.contains(
             "name=\"document\"; filename=\"fix-turn-2.diff\"\r\nContent-Type: application/octet-stream\r\n\r\n+a\n\r\n--BOUND--\r\n"
+        ));
+    }
+
+    #[test]
+    fn photo_and_media_group_go_as_multipart() {
+        let single = send_photo(
+            1,
+            Some(9),
+            PhotoUpload {
+                name: "moon.png".into(),
+                content_type: "image/png".into(),
+                bytes: b"PNG1".to_vec(),
+                caption_html: Some("A <b>moon</b>".into()),
+            },
+        );
+        assert_eq!(single.method, "sendPhoto");
+        let (_, body) = multipart(&single, "B").unwrap();
+        let body = String::from_utf8(body).unwrap();
+        assert!(body.contains("name=\"chat_id\"\r\n\r\n1\r\n"));
+        assert!(body.contains("name=\"message_thread_id\"\r\n\r\n9\r\n"));
+        assert!(body.contains("name=\"caption\"\r\n\r\nA <b>moon</b>\r\n"));
+        assert!(body.contains(
+            "name=\"photo\"; filename=\"moon.png\"\r\nContent-Type: image/png\r\n\r\nPNG1\r\n--B--\r\n"
+        ));
+
+        let album = send_media_group(
+            1,
+            Some(9),
+            vec![
+                PhotoUpload {
+                    name: "a.png".into(),
+                    content_type: "image/png".into(),
+                    bytes: b"A".to_vec(),
+                    caption_html: Some("First".into()),
+                },
+                PhotoUpload {
+                    name: "b.jpg".into(),
+                    content_type: "image/jpeg".into(),
+                    bytes: b"B".to_vec(),
+                    caption_html: None,
+                },
+            ],
+        );
+        assert_eq!(album.method, "sendMediaGroup");
+        let (_, body) = multipart(&album, "G").unwrap();
+        let body = String::from_utf8(body).unwrap();
+        assert!(body.contains("attach://photo0"));
+        assert!(body.contains("attach://photo1"));
+        assert!(body.contains(
+            "name=\"photo0\"; filename=\"a.png\"\r\nContent-Type: image/png\r\n\r\nA\r\n"
+        ));
+        assert!(body.contains(
+            "name=\"photo1\"; filename=\"b.jpg\"\r\nContent-Type: image/jpeg\r\n\r\nB\r\n--G--\r\n"
         ));
     }
 }

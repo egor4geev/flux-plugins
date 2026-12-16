@@ -166,7 +166,7 @@ impl Queued {
 fn ends_drafts(method: &str) -> bool {
     matches!(
         method,
-        "sendMessage" | "sendRichMessage" | "sendPhoto" | "sendDocument"
+        "sendMessage" | "sendRichMessage" | "sendPhoto" | "sendMediaGroup" | "sendDocument"
     )
 }
 
@@ -564,7 +564,7 @@ impl Transport {
         let Some(url) = self.url(queued.call.method) else {
             return;
         };
-        let upload = queued.call.upload.is_some().then(|| {
+        let upload = (!queued.call.uploads.is_empty()).then(|| {
             let boundary: String = host
                 .random(12)
                 .iter()
