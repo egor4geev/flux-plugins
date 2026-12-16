@@ -28,8 +28,8 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
 name = "flux-plugin-api"
-version = "0.8.1"
-source = "git+https://github.com/egor4geev/flux?rev=f645ed7b89c2be6c46518b5f2291378c5121619d#f645ed7b89c2be6c46518b5f2291378c5121619d"
+version = "0.9.0-beta.1"
+source = "git+https://github.com/egor4geev/flux?rev=c5d6320b00183a0b9d82f2301ecf3ef02de81c48#c5d6320b00183a0b9d82f2301ecf3ef02de81c48"
 dependencies = [
  "serde",
  "serde_json",
