@@ -1,6 +1,6 @@
 [package]
 name = "flux-remote"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -11,8 +11,8 @@ crate-type = ["cdylib"]
 doctest = false
 
 [dependencies]
-# Flux Plugin API 0.8 SDK (local path during 0.8.0 development; pin to 0.8.0 commit before merging to main).
-flux-plugin-api = { git = "https://github.com/egor4geev/flux", rev = "25c0981c769e8de919a71ce5ad8fd67306fc8e2b" }
+# Flux Plugin API 0.11 SDK (ChatGPT Part 1–2 on feature/chatgpt; pin to release commit before merging).
+flux-plugin-api = { git = "https://github.com/egor4geev/flux", rev = "f645ed7b89c2be6c46518b5f2291378c5121619d" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # The binding's one-time code.

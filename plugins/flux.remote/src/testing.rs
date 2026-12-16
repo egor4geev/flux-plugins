@@ -249,10 +249,15 @@ pub fn settle(bot: &mut Bot, host: &mut FakeHost) {
                     .count();
                 json!({ "message_thread_id": 500 + before as i64, "name": params["name"] })
             }
-            "sendMessage" | "sendRichMessage" | "editMessageText" => json!({
+            "sendMessage" | "sendRichMessage" | "editMessageText" | "sendPhoto"
+            | "sendDocument" => json!({
                 "message_id": 600 + id as i64,
                 "chat": { "id": params["chat_id"], "type": "private" },
             }),
+            "sendMediaGroup" => json!([{
+                "message_id": 600 + id as i64,
+                "chat": { "id": params["chat_id"], "type": "private" },
+            }]),
             _ => json!(true),
         };
         reply(bot, host, id, result);

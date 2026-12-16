@@ -33,7 +33,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use flux_plugin_api::remote::{Session, SessionState, Steps, TextUpdate, TurnSummary};
+use flux_plugin_api::remote::{AgentImage, Session, SessionState, Steps, TextUpdate, TurnSummary};
 use serde_json::Value;
 
 use crate::bot::Bot;
@@ -47,6 +47,13 @@ pub const REFRESH_MS: u64 = 20_000;
 /// «Thinking…» after the user's message waits this long for the session to start working (an
 /// unloaded one resumes first).
 const GETTING_GOING_MS: u64 = 60_000;
+
+/// Telegram rejects photos over 10 MB on `sendPhoto` / `sendMediaGroup` (send as document instead).
+const MAX_PHOTO_BYTES: usize = 10 * 1024 * 1024;
+/// Telegram's caption limit for photos and documents (in Unicode scalar values).
+const MAX_CAPTION_CHARS: usize = 1024;
+/// Maximum photos in a single `sendMediaGroup` album.
+const MAX_MEDIA_GROUP: usize = 10;
 
 #[derive(Default)]
 pub struct State {
@@ -67,6 +74,10 @@ pub struct State {
     /// Final messages on their way, by their tag's number: (topic, Markdown) — for the fallback.
     finals: BTreeMap<u64, (i64, String)>,
     next_final: u64,
+    /// Photo uploads on their way, by tag number: (topic, images) — for `sendDocument` fallback if
+    /// Telegram rejects `sendPhoto` / `sendMediaGroup` (e.g. invalid dimensions).
+    pending_photos: BTreeMap<u64, (i64, Vec<AgentImage>)>,
+    next_photo: u64,
     /// Telegram refused a rich message: the answers go as HTML from then on.
     no_rich: bool,
 }
@@ -207,6 +218,134 @@ pub fn on_steps(bot: &mut Bot, host: &mut dyn Host, session: &str, steps: &Steps
         bot.conversation.steps_open.remove(session);
     }
     send_steps(bot, host, session, thread, steps);
+}
+
+/// Generated images from a completed step (API 0.11): sent to the session's topic as `sendPhoto`
+/// (1 photo) or `sendMediaGroup` (2–10 photos), falling back to `sendDocument` for oversized or
+/// non-photo formats.
+pub fn on_images(bot: &mut Bot, host: &mut dyn Host, session: &str, images: &[AgentImage]) {
+    let Some(thread) = thread_of(bot, session) else {
+        return;
+    };
+    let Some(chat) = bot.chat() else {
+        return;
+    };
+    let non_empty: Vec<AgentImage> = images
+        .iter()
+        .filter(|img| !img.data.is_empty())
+        .cloned()
+        .collect();
+    if non_empty.is_empty() {
+        return;
+    }
+
+    let mut photo_batch: Vec<AgentImage> = Vec::new();
+    let flush_photos = |bot: &mut Bot, host: &mut dyn Host, batch: &mut Vec<AgentImage>| {
+        if batch.is_empty() {
+            return;
+        }
+        let drained = std::mem::take(batch);
+        for chunk in drained.chunks(MAX_MEDIA_GROUP) {
+            bot.conversation.next_photo += 1;
+            let number = bot.conversation.next_photo;
+            bot.conversation
+                .pending_photos
+                .insert(number, (thread, chunk.to_vec()));
+            let purpose = Purpose::new(Module::Conversation, format!("photo:{number}"));
+            let call = if chunk.len() == 1 {
+                telegram::send_photo(chat, Some(thread), photo_upload(&chunk[0], 0))
+            } else {
+                let uploads = chunk
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, img)| photo_upload(img, idx))
+                    .collect();
+                telegram::send_media_group(chat, Some(thread), uploads)
+            };
+            bot.call(host, call, Lane::Topic(thread), purpose);
+            sent_to_topic(bot, host, thread);
+        }
+    };
+
+    for (idx, image) in non_empty.into_iter().enumerate() {
+        if can_send_as_photo(&image) {
+            photo_batch.push(image);
+        } else {
+            flush_photos(bot, host, &mut photo_batch);
+            send_image_as_document(bot, host, chat, thread, &image, idx);
+        }
+    }
+    flush_photos(bot, host, &mut photo_batch);
+}
+
+fn can_send_as_photo(image: &AgentImage) -> bool {
+    if image.data.len() > MAX_PHOTO_BYTES {
+        return false;
+    }
+    matches!(
+        image.media_type.trim().to_ascii_lowercase().as_str(),
+        "image/png" | "image/jpeg" | "image/jpg" | "image/webp" | ""
+    )
+}
+
+fn image_filename(image: &AgentImage, index: usize) -> String {
+    if let Some(name) = image
+        .filename
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return name.to_string();
+    }
+    let ext = match image.media_type.trim().to_ascii_lowercase().as_str() {
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        "image/svg+xml" => "svg",
+        _ => "png",
+    };
+    if index == 0 {
+        format!("generated-image.{ext}")
+    } else {
+        format!("generated-image-{}.{ext}", index + 1)
+    }
+}
+
+fn image_caption_html(image: &AgentImage) -> Option<String> {
+    let raw = image.caption.as_deref()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    Some(render::escape(&render::cut(raw, MAX_CAPTION_CHARS)))
+}
+
+fn photo_upload(image: &AgentImage, index: usize) -> telegram::PhotoUpload {
+    let content_type = if image.media_type.trim().is_empty() {
+        "image/png".to_string()
+    } else {
+        image.media_type.clone()
+    };
+    telegram::PhotoUpload {
+        name: image_filename(image, index),
+        content_type,
+        bytes: image.data.clone(),
+        caption_html: image_caption_html(image),
+    }
+}
+
+fn send_image_as_document(
+    bot: &mut Bot,
+    host: &mut dyn Host,
+    chat: i64,
+    thread: i64,
+    image: &AgentImage,
+    index: usize,
+) {
+    let name = image_filename(image, index);
+    let caption = image_caption_html(image).unwrap_or_default();
+    let call = telegram::send_document(chat, Some(thread), &name, image.data.clone(), &caption);
+    bot.call(host, call, Lane::Topic(thread), Purpose::none());
+    sent_to_topic(bot, host, thread);
 }
 
 fn send_steps(bot: &mut Bot, host: &mut dyn Host, session: &str, thread: i64, steps: &Steps) {
@@ -454,6 +593,29 @@ pub fn sent_to_topic(bot: &mut Bot, host: &mut dyn Host, thread: i64) {
 }
 
 pub fn on_answer(bot: &mut Bot, host: &mut dyn Host, tag: &str, result: Result<Value, TgError>) {
+    if let Some(number) = tag
+        .strip_prefix("photo:")
+        .and_then(|n| n.parse::<u64>().ok())
+    {
+        let Some((thread, images)) = bot.conversation.pending_photos.remove(&number) else {
+            return;
+        };
+        match result {
+            Ok(_) => {}
+            Err(err) if err.topic_gone() => {}
+            Err(err) => {
+                host.log(&format!(
+                    "Sending generated photo(s) failed ({err:?}): sending as document"
+                ));
+                if let Some(chat) = bot.chat() {
+                    for (idx, image) in images.iter().enumerate() {
+                        send_image_as_document(bot, host, chat, thread, image, idx);
+                    }
+                }
+            }
+        }
+        return;
+    }
     let Some(number) = tag
         .strip_prefix("final:")
         .and_then(|n| n.parse::<u64>().ok())
@@ -909,6 +1071,127 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn generated_images_send_as_photo_album_or_document_with_fallback() {
+        let mut host = FakeHost::default();
+        let mut bot = bot_with_topic(&mut host, 77, "s1");
+        let mut tg = Telegram::default();
+
+        // 1. Single PNG goes via sendPhoto into the session's topic.
+        bot.on_claude(
+            &mut host,
+            ClaudeEvent::Images(
+                "s1".into(),
+                vec![AgentImage {
+                    media_type: "image/png".into(),
+                    data: b"PNG-1".to_vec(),
+                    caption: Some("A <moon>".into()),
+                    filename: Some("moon.png".into()),
+                }],
+            ),
+        );
+        let calls = tg.flush(&mut bot, &mut host);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "sendPhoto");
+        assert_eq!(calls[0].1["message_thread_id"], 77);
+        assert_eq!(calls[0].1["caption"], "A &lt;moon&gt;");
+        assert_eq!(calls[0].1["photo"]["filename"], "moon.png");
+
+        // 2. Multiple PNGs go via sendMediaGroup.
+        bot.on_claude(
+            &mut host,
+            ClaudeEvent::Images(
+                "s1".into(),
+                vec![
+                    AgentImage {
+                        media_type: "image/png".into(),
+                        data: b"IMG1".to_vec(),
+                        caption: Some("Set".into()),
+                        filename: Some("a.png".into()),
+                    },
+                    AgentImage {
+                        media_type: "image/jpeg".into(),
+                        data: b"IMG2".to_vec(),
+                        caption: None,
+                        filename: Some("b.jpg".into()),
+                    },
+                ],
+            ),
+        );
+        let calls = tg.flush(&mut bot, &mut host);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "sendMediaGroup");
+        assert_eq!(calls[0].1["message_thread_id"], 77);
+        assert_eq!(calls[0].1["media"][0]["media"], "attach://photo0");
+        assert_eq!(calls[0].1["media"][0]["caption"], "Set");
+        assert_eq!(calls[0].1["media"][1]["media"], "attach://photo1");
+        assert_eq!(calls[0].1["photo0"]["filename"], "a.png");
+        assert_eq!(calls[0].1["photo1"]["filename"], "b.jpg");
+
+        // 3. Non-photo format (SVG) goes via sendDocument.
+        bot.on_claude(
+            &mut host,
+            ClaudeEvent::Images(
+                "s1".into(),
+                vec![AgentImage {
+                    media_type: "image/svg+xml".into(),
+                    data: b"<svg/>".to_vec(),
+                    caption: Some("Diagram".into()),
+                    filename: Some("diagram.svg".into()),
+                }],
+            ),
+        );
+        let calls = tg.flush(&mut bot, &mut host);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "sendDocument");
+        assert_eq!(calls[0].1["document"]["filename"], "diagram.svg");
+
+        // 4. Unbound session produces no Telegram calls.
+        bot.on_claude(
+            &mut host,
+            ClaudeEvent::Images(
+                "unknown-session".into(),
+                vec![AgentImage {
+                    media_type: "image/png".into(),
+                    data: b"PNG".to_vec(),
+                    caption: None,
+                    filename: None,
+                }],
+            ),
+        );
+        assert!(tg.flush(&mut bot, &mut host).is_empty());
+
+        // 5. sendPhoto refusal falls back to sendDocument.
+        bot.on_claude(
+            &mut host,
+            ClaudeEvent::Images(
+                "s1".into(),
+                vec![AgentImage {
+                    media_type: "image/png".into(),
+                    data: b"ODD".to_vec(),
+                    caption: Some("Wide".into()),
+                    filename: Some("wide.png".into()),
+                }],
+            ),
+        );
+        let (req_id, _) = host.last_call("sendPhoto").expect("sendPhoto queued");
+        let err_body = serde_json::to_vec(&json!({
+            "ok": false,
+            "error_code": 400,
+            "description": "Bad Request: PHOTO_INVALID_DIMENSIONS"
+        }))
+        .unwrap();
+        bot.on_http_head(req_id, 400);
+        bot.on_http_body(req_id, &err_body);
+        bot.on_http_done(&mut host, req_id, None);
+        let calls = tg.flush(&mut bot, &mut host);
+        assert!(
+            calls
+                .iter()
+                .any(|(m, p)| { m == "sendDocument" && p["document"]["filename"] == "wide.png" })
         );
     }
 }
