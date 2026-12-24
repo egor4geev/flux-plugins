@@ -1,8 +1,11 @@
 # Solarized for Flux: Ethan Schoonover's palette (MIT), light and dark, on Flux's glass. Tokens the
-# themes don't name come from Flux Night (dark) and Flux Day (light): `docs/themes.md` in Flux.
+# themes don't name come from Flux Night (dark) and Flux Day (light): `docs/themes.md` in Flux. The
+# files name only the tokens Flux 0.9.0 knows too: one it doesn't know is a mistake there, and the plugin
+# API is the same 0.11 in both, so it can't tell them apart. Flux 0.10.0 takes the color of the middle
+# island (`editor`) from `terminal.background`, and `text_soft` from the two texts around it.
 id = "flux.solarized"
 name = "Solarized"
-version = "0.1.0"
+version = "0.2.0"
 api = "0.2"
 authors = ["Egor Ageev"]
 description = "Solarized Light and Solarized Dark: Ethan Schoonover's precise, low-contrast palette on Flux's frosted glass. A light and a dark theme — a pair for Sync with OS."
