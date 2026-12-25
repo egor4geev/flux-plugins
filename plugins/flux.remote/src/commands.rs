@@ -35,12 +35,15 @@ use flux_plugin_api::remote::{ContextUsage, Mode, Session, UsageLimits, UsageWin
 use flux_plugin_api::system::LocalTime;
 use serde_json::Value;
 
+use crate::activity;
 use crate::bot::Bot;
 use crate::conversation;
 use crate::general::{self, folder_name, title_of};
 use crate::handoff;
 use crate::host::{Host, trf};
 use crate::keys::{self, Kind};
+use crate::mirror;
+use crate::model::LogKind;
 use crate::newchat::mode_name;
 use crate::render::{MESSAGE_LIMIT, cut, escape, length};
 use crate::telegram::{self, Button, CallbackQuery, Keyboard, Message, TgError};
@@ -65,7 +68,7 @@ pub enum Command {
 }
 
 /// The «/» menu: (command, what it does — translated).
-const COMMANDS: [(&str, Command, &str); 9] = [
+pub const COMMANDS: [(&str, Command, &str); 9] = [
     ("new", Command::New, "New agent chat"),
     ("sessions", Command::Sessions, "Sessions in Flux"),
     ("flows", Command::Flows, "Automations in Flux"),
@@ -92,6 +95,12 @@ pub struct State {
     /// `/rename` without a name: the topic whose next message is the session's new title, and the
     /// session.
     renaming: BTreeMap<i64, String>,
+}
+
+impl State {
+    pub fn is_opened_topic(&self, thread: i64) -> bool {
+        self.opened.contains(&thread)
+    }
 }
 
 /// The command a text starts with — "/mode", "/mode@flux_bot"; none — not one of the bot's.
@@ -145,12 +154,38 @@ pub fn on_message(bot: &mut Bot, host: &mut dyn Host, message: &Message) -> bool
     bot.commands.renaming.remove(&thread);
     crate::flows::cancel_edit(bot);
     match command {
-        Command::New => crate::newchat::start_new_command(bot, host, thread),
+        Command::New => {
+            let outcome = host.tr("Started");
+            activity::record(bot, host, LogKind::Command, "plus", false, "/new", outcome);
+            crate::newchat::start_new_command(bot, host, thread);
+        }
         Command::Sessions => {
+            let outcome = host.tr("Done");
+            activity::record(
+                bot,
+                host,
+                LogKind::Command,
+                "chat",
+                false,
+                "/sessions",
+                outcome,
+            );
             let (html, keyboard) = sessions_page(bot, host, 0);
             send(bot, host, thread, &html, Some(&keyboard));
         }
-        Command::Flows => crate::flows::show_status(bot, host, thread),
+        Command::Flows => {
+            let outcome = host.tr("Done");
+            activity::record(
+                bot,
+                host,
+                LogKind::Command,
+                "flows",
+                false,
+                "/flows",
+                outcome,
+            );
+            crate::flows::show_status(bot, host, thread);
+        }
         Command::Context => context(bot, host, thread, session.as_deref()),
         Command::Rename => match session {
             Some(session) => {
@@ -201,8 +236,32 @@ pub fn on_message(bot: &mut Bot, host: &mut dyn Host, message: &Message) -> bool
                 send(bot, host, thread, &escape(&text), None);
             }
         },
-        Command::Usage => usage(bot, host, thread),
-        Command::Settings => crate::menu::open(bot, host, thread),
+        Command::Usage => {
+            let outcome = host.tr("Done");
+            activity::record(
+                bot,
+                host,
+                LogKind::Command,
+                "gauge",
+                false,
+                "/usage",
+                outcome,
+            );
+            usage(bot, host, thread);
+        }
+        Command::Settings => {
+            let outcome = host.tr("Done");
+            activity::record(
+                bot,
+                host,
+                LogKind::Command,
+                "settings",
+                false,
+                "/settings",
+                outcome,
+            );
+            crate::menu::open(bot, host, thread);
+        }
     }
     true
 }
@@ -259,6 +318,17 @@ fn rename(bot: &mut Bot, host: &mut dyn Host, thread: i64, session: &str, name: 
         topic.title = title.clone();
     }
     bot.save(host);
+    mirror::broadcast_topics(bot, host);
+    bot.broadcast_sessions(host);
+    activity::record(
+        bot,
+        host,
+        LogKind::Command,
+        "pencil",
+        false,
+        "/rename",
+        title.clone(),
+    );
     bot.call(
         host,
         telegram::rename_topic(chat, thread, &title),
@@ -288,6 +358,18 @@ fn delete(bot: &mut Bot, host: &mut dyn Host, query: &CallbackQuery, session: &s
     };
     bot.store.forget_topic(thread);
     bot.save(host);
+    mirror::broadcast_topics(bot, host);
+    bot.broadcast_sessions(host);
+    let log_outcome = host.tr("Session closed");
+    activity::record(
+        bot,
+        host,
+        LogKind::Command,
+        "trash",
+        false,
+        "/delete",
+        log_outcome,
+    );
     bot.call(
         host,
         telegram::delete_topic(chat, thread),
@@ -507,6 +589,16 @@ fn mode_pressed(
             bot.answer_press(host, query, None);
             let html = escape(&trf(host, "Mode: {0}", &[&mode_name(host, mode)]));
             edit(bot, host, query, &html, None);
+            let log_outcome = mode_name(host, mode);
+            activity::record(
+                bot,
+                host,
+                LogKind::Command,
+                "shield",
+                mode == Mode::Bypass,
+                "/mode",
+                log_outcome,
+            );
             // Flux tells the new mode with the session's next change: the topic's first line and
             // «Общее» follow it now.
             if let Some(found) = bot.sessions.get_mut(session) {
@@ -534,10 +626,27 @@ fn context(bot: &mut Bot, host: &mut dyn Host, thread: i64, session: Option<&str
             bot.sessions.insert(item.id.clone(), item);
         }
     }
-    let html = match session {
-        Some(id) => session_context_html(bot, host, id),
-        None => all_context_html(bot, host),
+    let (html, outcome) = match session {
+        Some(id) => {
+            let outcome = bot
+                .sessions
+                .get(id)
+                .and_then(|s| s.context)
+                .map(|c| trf(host, "Context {0}%", &[&c.percent]))
+                .unwrap_or_else(|| host.tr("Done"));
+            (session_context_html(bot, host, id), outcome)
+        }
+        None => (all_context_html(bot, host), host.tr("Done")),
     };
+    activity::record(
+        bot,
+        host,
+        LogKind::Command,
+        "gauge",
+        false,
+        "/context",
+        outcome,
+    );
     send(bot, host, thread, &html, None);
 }
 

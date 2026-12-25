@@ -11,11 +11,12 @@ use serde_json::Value;
 use crate::bot::Bot;
 use crate::general::{folder_name, title_of};
 use crate::host::{Host, trf};
+use crate::model::{LogKind, ToWindow};
 use crate::render::{RICH_LIMIT, cut, escape};
 use crate::store::Topic;
 use crate::telegram::{self, CallbackQuery, ForumTopic, Message, TgError};
 use crate::transport::{Lane, Module, Purpose};
-use crate::{awake, general, newchat, requests};
+use crate::{activity, awake, general, mirror, newchat, requests};
 
 /// The manifest's `[[claude-actions]]` id.
 pub const ACTION: &str = "continue";
@@ -26,6 +27,16 @@ const TRANSCRIPT: u32 = 6;
 pub struct State {
     /// The sessions whose topic is being made.
     making: Vec<String>,
+    /// Sessions requested from the Flux Remote window: select their topic once created.
+    select_after: Vec<String>,
+}
+
+/// «Continue in Telegram» triggered from the Flux Remote large window.
+pub fn continue_from_window(bot: &mut Bot, host: &mut dyn Host, session: &str) {
+    if !bot.handoff.select_after.iter().any(|s| s == session) {
+        bot.handoff.select_after.push(session.to_string());
+    }
+    continue_in_telegram(bot, host, session);
 }
 
 /// The console's action: a topic for the session.
@@ -77,6 +88,7 @@ fn opened(bot: &mut Bot, host: &mut dyn Host, session: &str, topic: ForumTopic) 
         return;
     };
     let thread = topic.message_thread_id;
+    let topic_title = topic.name.clone();
     let agent_name = found.agent_name.clone();
     bot.store.add_topic(Topic {
         thread,
@@ -88,6 +100,23 @@ fn opened(bot: &mut Bot, host: &mut dyn Host, session: &str, topic: ForumTopic) 
         agent_name: agent_name.clone(),
     });
     bot.save(host);
+    mirror::broadcast_topics(bot, host);
+    bot.broadcast_sessions(host);
+    let log_title = host.tr("Continue in Telegram");
+    let log_outcome = trf(host, "Topic «{0}»", &[&topic_title]);
+    activity::record(
+        bot,
+        host,
+        LogKind::Command,
+        "send",
+        false,
+        log_title,
+        log_outcome,
+    );
+    if let Some(pos) = bot.handoff.select_after.iter().position(|s| s == session) {
+        bot.handoff.select_after.remove(pos);
+        host.broadcast(&ToWindow::SelectTopic(thread));
+    }
     let lane = Lane::Topic(thread);
     let first = newchat::head_html(host, &folder_name(&found.project), &agent_name, found.mode);
     newchat::head_shows(bot, session, found.mode, &agent_name);
@@ -199,7 +228,10 @@ pub fn on_answer(bot: &mut Bot, host: &mut dyn Host, tag: &str, result: Result<V
             bot.handoff.making.retain(|making| making != first);
             match result.and_then(telegram::result::<ForumTopic>) {
                 Ok(topic) => opened(bot, host, first, topic),
-                Err(err) => host.log(&format!("Couldn't make the session's topic: {err:?}")),
+                Err(err) => {
+                    bot.handoff.select_after.retain(|s| s != first);
+                    host.log(&format!("Couldn't make the session's topic: {err:?}"));
+                }
             }
         }
         // The topic's first message: it follows the session's mode.

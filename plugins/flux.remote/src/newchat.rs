@@ -19,11 +19,14 @@ use flux_plugin_api::agents::AgentInfo;
 use flux_plugin_api::remote::{Mode, Project, Session};
 use serde_json::Value;
 
+use crate::activity;
 use crate::bot::Bot;
 use crate::conversation;
 use crate::general::folder_name;
 use crate::host::{Host, NewSession, trf};
 use crate::keys::{self, Kind};
+use crate::mirror;
+use crate::model::{LogKind, ToWindow};
 use crate::render;
 use crate::store::Topic;
 use crate::telegram::{self, Button, CallbackQuery, ForumTopic, Keyboard, Message, TgError};
@@ -53,6 +56,7 @@ struct Creating {
     agent_id: String,
     agent_name: String,
     agent_chosen: bool,
+    from_flux: bool,
 }
 
 /// A new chat waiting for its agent and/or project.
@@ -187,6 +191,7 @@ fn create_new_topic(
             agent_id: agent.id.clone(),
             agent_name: agent.name.clone(),
             agent_chosen,
+            from_flux: bot.mirror.local_origin,
         },
     );
     bot.call(
@@ -504,6 +509,23 @@ pub fn bind(
         agent_name: agent_name.clone(),
     });
     bot.save(host);
+    mirror::broadcast_topics(bot, host);
+    bot.broadcast_sessions(host);
+    let shown_title = if !title.is_empty() {
+        title.clone()
+    } else {
+        chat.project.name.clone()
+    };
+    let log_outcome = trf(host, "Session «{0}»", &[&shown_title]);
+    activity::record(
+        bot,
+        host,
+        LogKind::Command,
+        "plus",
+        false,
+        "/new",
+        log_outcome,
+    );
     if !title.is_empty() {
         let call = telegram::rename_topic(chat_id, thread, &title);
         bot.call(
@@ -565,6 +587,7 @@ pub fn on_answer(bot: &mut Bot, host: &mut dyn Host, tag: &str, result: Result<V
             agent_id,
             agent_name,
             agent_chosen,
+            from_flux,
         }) = bot.newchat.creating.remove(&key)
         else {
             return;
@@ -572,6 +595,9 @@ pub fn on_answer(bot: &mut Bot, host: &mut dyn Host, tag: &str, result: Result<V
         match result.and_then(telegram::result::<ForumTopic>) {
             Ok(topic) => {
                 let thread = topic.message_thread_id;
+                if from_flux {
+                    host.broadcast(&ToWindow::SelectTopic(thread));
+                }
                 let mut projects = host.projects().unwrap_or_default();
                 projects.sort_by_key(|project| !project.open);
                 if projects.is_empty() {

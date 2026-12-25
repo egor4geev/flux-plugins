@@ -393,6 +393,18 @@ impl Host for FakeHost {
         self.secrets.get(key).cloned()
     }
 
+    fn set_secret(&mut self, key: &str, value: Option<&str>) -> Result<(), String> {
+        match value {
+            Some(secret) => {
+                self.secrets.insert(key.into(), secret.into());
+            }
+            None => {
+                self.secrets.remove(key);
+            }
+        }
+        Ok(())
+    }
+
     fn setting(&self, key: &str) -> Option<Value> {
         self.settings.get(key).cloned()
     }
@@ -426,6 +438,10 @@ impl Host for FakeHost {
     }
 
     fn broadcast(&mut self, message: &ToWindow) {
+        self.windows.push(message.clone());
+    }
+
+    fn send_to(&mut self, _window: u64, message: &ToWindow) {
         self.windows.push(message.clone());
     }
 

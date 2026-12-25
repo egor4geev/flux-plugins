@@ -42,13 +42,13 @@ use serde_json::Value;
 
 use crate::host::Host;
 use crate::keys::{self, Kind};
-use crate::model::{Connection, ToService, ToWindow};
+use crate::model::{Connection, SessionEntry, SessionStatus, ToService, ToWindow, WindowSnapshot};
 use crate::store::Store;
 use crate::telegram::{self, Call, CallbackQuery, Me, Message, TgError, Update};
 use crate::transport::{Incoming, Lane, Module, Purpose, Transport};
 use crate::{
-    awake, binding, commands, conversation, flows, general, handoff, inbox, late, menu, newchat,
-    requests, task, turn,
+    activity, awake, binding, commands, conversation, flows, general, handoff, inbox, late, menu,
+    mirror, newchat, requests, task, turn,
 };
 
 /// Agent and system events, as the SDK brings them (`lib.rs` turns `Event`s into these).
@@ -125,6 +125,8 @@ pub struct Bot {
     pub inbox: inbox::State,
     pub task: task::State,
     pub flows: flows::State,
+    pub activity: activity::State,
+    pub mirror: mirror::State,
 }
 
 impl Bot {
@@ -153,6 +155,8 @@ impl Bot {
             inbox: Default::default(),
             task: Default::default(),
             flows: Default::default(),
+            activity: Default::default(),
+            mirror: Default::default(),
         }
     }
 
@@ -235,13 +239,116 @@ impl Bot {
             .unwrap_or_default()
     }
 
+    /// Human-readable display title of the bot for the chat pane header.
+    pub fn bot_title(&self) -> String {
+        self.me
+            .as_ref()
+            .map(|me| {
+                if !me.first_name.trim().is_empty() {
+                    me.first_name.trim().to_string()
+                } else if !me.username.trim().is_empty() {
+                    format!("@{}", me.username.trim())
+                } else {
+                    "Flux Remote".into()
+                }
+            })
+            .unwrap_or_else(|| "Flux Remote".into())
+    }
+
+    /// Open sessions snapshot for the Sessions page (newest first, never private/empty).
+    pub fn sessions_snapshot(&self) -> Vec<SessionEntry> {
+        let mut sessions: Vec<&Session> = self
+            .sessions
+            .values()
+            .filter(|session| !session.id.trim().is_empty())
+            .collect();
+        sessions.sort_by(|a, b| b.updated.cmp(&a.updated).then_with(|| a.id.cmp(&b.id)));
+        sessions
+            .into_iter()
+            .map(|session| {
+                let topic = self.store.topic_by_session(&session.id);
+                let title = topic
+                    .map(|t| t.title.clone())
+                    .filter(|t| !t.trim().is_empty())
+                    .unwrap_or_else(|| general::title_of(session));
+                let state = if session.state == flux_plugin_api::remote::SessionState::Waiting
+                    || session.request.is_some()
+                {
+                    SessionStatus::Waiting
+                } else {
+                    match session.state {
+                        flux_plugin_api::remote::SessionState::Starting
+                        | flux_plugin_api::remote::SessionState::Working
+                            if session.mode == flux_plugin_api::remote::Mode::Plan =>
+                        {
+                            SessionStatus::Planning
+                        }
+                        flux_plugin_api::remote::SessionState::Starting
+                        | flux_plugin_api::remote::SessionState::Working
+                        | flux_plugin_api::remote::SessionState::Waiting => SessionStatus::Working,
+                        flux_plugin_api::remote::SessionState::Idle
+                        | flux_plugin_api::remote::SessionState::Unloaded
+                            if session.unseen =>
+                        {
+                            SessionStatus::Done
+                        }
+                        flux_plugin_api::remote::SessionState::Idle
+                        | flux_plugin_api::remote::SessionState::Unloaded => SessionStatus::Done,
+                    }
+                };
+                SessionEntry {
+                    id: session.id.clone(),
+                    title,
+                    agent: session.agent.clone(),
+                    agent_name: session.agent_name.clone(),
+                    state,
+                    topic_thread: topic.map(|t| t.thread),
+                    updated: session.updated,
+                }
+            })
+            .collect()
+    }
+
+    pub fn broadcast_sessions(&self, host: &mut dyn Host) {
+        host.broadcast(&ToWindow::Sessions(self.sessions_snapshot()));
+    }
+
+    pub fn broadcast_settings(&self, host: &mut dyn Host) {
+        host.broadcast(&ToWindow::Settings {
+            late_mode: late::setting(host).to_string(),
+            awake_on_power: host.setting(awake::ON_POWER) == Some(Value::Bool(true)),
+        });
+    }
+
+    pub fn snapshot(&self, host: &dyn Host) -> WindowSnapshot {
+        WindowSnapshot {
+            connection: self.connection.clone(),
+            bot_title: self.bot_title(),
+            bot_username: self.bot_name(),
+            bound_owner: self.store.owner.as_ref().map(|o| o.name.clone()),
+            late_mode: late::setting(host).to_string(),
+            awake_on_power: host.setting(awake::ON_POWER) == Some(Value::Bool(true)),
+            sessions: self.sessions_snapshot(),
+            log: self.activity.entries(),
+            topics: mirror::topic_list(self, host),
+            messages: self.mirror.messages_snapshot(),
+        }
+    }
+
     pub fn call(&mut self, host: &mut dyn Host, call: Call, lane: Lane, purpose: Purpose) {
         self.tg.send(host, call, lane, purpose);
     }
 
     /// Answers a button's press at once (a short note over the chat, or nothing): the module that
-    /// handles the press calls it first.
+    /// handles the press calls it first. Local presses from Flux have an empty query id and show
+    /// feedback directly in Flux without calling Telegram's `answerCallbackQuery`.
     pub fn answer_press(&mut self, host: &mut dyn Host, query: &CallbackQuery, text: Option<&str>) {
+        if query.id.is_empty() {
+            if let Some(toast) = text {
+                host.broadcast(&ToWindow::Toast(toast.to_string()));
+            }
+            return;
+        }
         self.call(
             host,
             telegram::answer_press(&query.id, text),
@@ -260,7 +367,8 @@ impl Bot {
         if self.connection == connection {
             return;
         }
-        self.connection = connection.clone();
+        let prev = std::mem::replace(&mut self.connection, connection.clone());
+        activity::on_connection_change(self, host, &prev, &connection);
         host.broadcast(&ToWindow::Connection(connection.clone()));
         let line = binding::status_line(host, &connection);
         match &line {
@@ -272,10 +380,70 @@ impl Bot {
     pub fn settings_changed(&mut self, host: &mut dyn Host) {
         binding::settings_changed(self, host);
         awake::update(self, host);
+        self.broadcast_settings(host);
     }
 
     pub fn on_window(&mut self, host: &mut dyn Host, window: Option<u64>, message: ToService) {
-        binding::on_window(self, host, window, &message);
+        match message {
+            ToService::Hello => {
+                let snap = ToWindow::Snapshot(Box::new(self.snapshot(host)));
+                match window {
+                    Some(id) => host.send_to(id, &snap),
+                    None => host.broadcast(&snap),
+                }
+            }
+            ToService::SetToken(token) => {
+                let trimmed = token.trim();
+                if !trimmed.is_empty() && host.set_secret(binding::TOKEN, Some(trimmed)).is_ok() {
+                    binding::start(self, host);
+                }
+            }
+            ToService::ClearToken => {
+                let _ = host.set_secret(binding::TOKEN, None);
+                mirror::forget(self, host);
+                binding::start(self, host);
+            }
+            ToService::NewCode | ToService::Unbind | ToService::CheckAgain => {
+                binding::on_window(self, host, window, &message);
+            }
+            ToService::SetLate(mode) => {
+                if matches!(mode.as_str(), late::ASK | late::ALWAYS | late::NEVER)
+                    && host
+                        .set_setting(late::SETTING, &serde_json::json!(mode))
+                        .is_ok()
+                {
+                    self.broadcast_settings(host);
+                }
+            }
+            ToService::SetAwake(on) => {
+                if host
+                    .set_setting(awake::ON_POWER, &serde_json::json!(on))
+                    .is_ok()
+                {
+                    awake::update(self, host);
+                    self.broadcast_settings(host);
+                }
+            }
+            ToService::ContinueSession(session_id) => {
+                if let Some(topic) = self.store.topic_by_session(&session_id) {
+                    let select = ToWindow::SelectTopic(topic.thread);
+                    match window {
+                        Some(id) => host.send_to(id, &select),
+                        None => host.broadcast(&select),
+                    }
+                } else {
+                    handoff::continue_from_window(self, host, &session_id);
+                }
+            }
+            ToService::ClearLog => activity::clear(self, host),
+            ToService::MarkTopicRead(thread) => mirror::mark_read(self, host, thread),
+            ToService::ChatSend { thread, text } => mirror::on_flux_send(self, host, thread, &text),
+            ToService::ChatPress {
+                thread,
+                message_id,
+                data,
+            } => mirror::on_flux_press(self, host, thread, message_id, &data),
+        }
     }
 
     // --- Telegram ---
@@ -291,6 +459,23 @@ impl Bot {
     pub fn on_http_done(&mut self, host: &mut dyn Host, request: u64, error: Option<String>) {
         let incoming = self.tg.on_done(host, request, error);
         self.incoming(host, incoming);
+        for (call, result) in self.tg.take_mirror_events() {
+            mirror::on_tg_call(self, host, call, result);
+        }
+    }
+
+    /// Routes a synthetic user message sent from the Flux Remote window through the real pipeline.
+    pub fn on_local_message(&mut self, host: &mut dyn Host, message: Message) {
+        if commands::on_message(self, host, &message) || commands::take_title(self, host, &message)
+        {
+            return;
+        }
+        self.route(host, &message);
+    }
+
+    /// Routes a synthetic button press from the Flux Remote window through the real pipeline.
+    pub fn on_local_press(&mut self, host: &mut dyn Host, query: CallbackQuery) {
+        self.on_press(host, query);
     }
 
     fn incoming(&mut self, host: &mut dyn Host, incoming: Vec<Incoming>) {
@@ -378,6 +563,18 @@ impl Bot {
         if message.is_service() {
             return;
         }
+        let effective_thread = if message.text.as_deref().and_then(commands::parse).is_some()
+            && message
+                .thread()
+                .is_some_and(|t| self.commands.is_opened_topic(t))
+        {
+            self.store.general
+        } else {
+            message.thread().or(self.store.general)
+        };
+        if let Some(thread) = effective_thread {
+            mirror::on_incoming_user_message(self, host, &message, thread);
+        }
         if commands::on_message(self, host, &message)
             || commands::take_title(self, host, &message)
             || late::hold(self, host, &message)
@@ -428,6 +625,11 @@ impl Bot {
             Module::Inbox => inbox::on_answer(self, host, &purpose.tag, result),
             Module::Task => task::on_answer(self, host, &purpose.tag, result),
             Module::Flows => flows::on_answer(self, host, &purpose.tag, result),
+            Module::Mirror => {
+                if let Err(err) = result {
+                    host.log(&format!("Mirror echo failed: {err:?}"));
+                }
+            }
         }
     }
 
@@ -441,12 +643,14 @@ impl Bot {
                 conversation::on_session(self, host, &session);
                 general::sessions_changed(self, host);
                 awake::update(self, host);
+                self.broadcast_sessions(host);
             }
             ClaudeEvent::Gone(session) => {
                 self.sessions.remove(&session);
                 conversation::on_gone(self, host, &session);
                 general::sessions_changed(self, host);
                 awake::update(self, host);
+                self.broadcast_sessions(host);
             }
             ClaudeEvent::Text(update) => conversation::on_text(self, host, &update),
             ClaudeEvent::Images(session, images) => {
@@ -464,9 +668,26 @@ impl Bot {
             ClaudeEvent::TurnEnded(session, summary) => {
                 conversation::on_turn_end(self, host, &session, &summary);
                 general::sessions_changed(self, host);
+                self.broadcast_sessions(host);
             }
             ClaudeEvent::Failed(session, error) => {
-                conversation::on_failed(self, host, &session, &error)
+                conversation::on_failed(self, host, &session, &error);
+                let title = self
+                    .store
+                    .topic_by_session(&session)
+                    .map(|t| t.title.clone())
+                    .filter(|t| !t.is_empty())
+                    .or_else(|| self.sessions.get(&session).map(general::title_of))
+                    .unwrap_or_else(|| host.tr("Untitled session"));
+                activity::record(
+                    self,
+                    host,
+                    crate::model::LogKind::Failure,
+                    "warning",
+                    true,
+                    title,
+                    crate::render::cut(error.trim(), 80),
+                );
             }
             ClaudeEvent::Limits(limits) => general::on_limits(self, host, limits),
             ClaudeEvent::Region(region) => general::on_region(self, host, &region),

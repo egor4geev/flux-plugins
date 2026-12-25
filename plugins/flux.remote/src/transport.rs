@@ -114,6 +114,7 @@ pub enum Module {
     Inbox,
     Task,
     Flows,
+    Mirror,
 }
 
 /// What the transport hands to the bot.
@@ -204,6 +205,8 @@ pub struct Transport {
     poll_timer: Option<u64>,
     statuses: HashMap<u64, u16>,
     bodies: HashMap<u64, Vec<u8>>,
+    /// Completed Telegram API calls captured for the in-window mirror chat.
+    mirror_events: Vec<(Call, Result<Value, TgError>)>,
 }
 
 impl Default for Transport {
@@ -230,7 +233,13 @@ impl Transport {
             poll_timer: None,
             statuses: HashMap::new(),
             bodies: HashMap::new(),
+            mirror_events: Vec::new(),
         }
+    }
+
+    /// Drains completed Telegram calls captured for the mirror chat.
+    pub fn take_mirror_events(&mut self) -> Vec<(Call, Result<Value, TgError>)> {
+        std::mem::take(&mut self.mirror_events)
     }
 
     /// A new token (or none): everything waiting or in flight is dropped.
@@ -251,6 +260,7 @@ impl Transport {
         self.ended.clear();
         self.statuses.clear();
         self.bodies.clear();
+        self.mirror_events.clear();
         self.offset = None;
         self.token = token;
     }
@@ -413,7 +423,18 @@ impl Transport {
                         ..queued
                     });
                 }
-                result => out.push(Incoming::Answer(queued.purpose, result)),
+                result => {
+                    if queued.purpose.module != Module::Mirror {
+                        match &result {
+                            Ok(value) => self.mirror_events.push((queued.call, Ok(value.clone()))),
+                            Err(err) if err.not_modified() => {
+                                self.mirror_events.push((queued.call, Err(err.clone())));
+                            }
+                            _ => {}
+                        }
+                    }
+                    out.push(Incoming::Answer(queued.purpose, result));
+                }
             }
         }
         self.pump(host);

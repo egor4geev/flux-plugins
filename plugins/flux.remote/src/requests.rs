@@ -21,11 +21,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use flux_plugin_api::remote::{PermissionRequest, Question, Request, RequestKind, Response};
 use serde_json::Value;
 
+use crate::activity;
 use crate::bot::Bot;
 use crate::conversation;
 use crate::handoff;
 use crate::host::{Host, trf};
 use crate::keys::{self, Kind};
+use crate::model::LogKind;
 use crate::render;
 use crate::telegram::{self, Button, CallbackQuery, Keyboard, Message, TgError};
 use crate::transport::{Lane, Module, Purpose};
@@ -722,7 +724,18 @@ fn answer(bot: &mut Bot, host: &mut dyn Host, key: u64, response: &Response, res
     let Some(card) = bot.requests.cards.get(&key) else {
         return;
     };
-    let (session, request) = (card.session.clone(), card.request.id.clone());
+    let (session, request, kind) = (
+        card.session.clone(),
+        card.request.id.clone(),
+        card.request.kind.clone(),
+    );
+    let session_title = bot
+        .store
+        .topic_by_session(&session)
+        .map(|t| t.title.clone())
+        .filter(|t| !t.trim().is_empty())
+        .or_else(|| bot.sessions.get(&session).map(crate::general::title_of))
+        .unwrap_or_else(|| host.tr("Untitled session"));
     match host.answer(&session, &request, response) {
         Ok(()) => {
             if bot
@@ -733,6 +746,52 @@ fn answer(bot: &mut Bot, host: &mut dyn Host, key: u64, response: &Response, res
             {
                 bot.requests.waiting.remove(&session);
             }
+            let from_flux = bot.mirror.local_origin;
+            let (icon, title, outcome) = match &kind {
+                RequestKind::Permission(perm) => {
+                    let subj_raw = perm.subject.as_deref().unwrap_or_default().trim();
+                    let subj = if !subj_raw.is_empty() {
+                        render::cut(subj_raw, 50)
+                    } else if !perm.tool.trim().is_empty() {
+                        perm.tool.trim().to_string()
+                    } else {
+                        perm.title.trim().to_string()
+                    };
+                    let outcome = match (response, from_flux) {
+                        (Response::Allow(_), false) => host.tr("Allowed from the phone"),
+                        (Response::Allow(_), true) => host.tr("Allowed from Flux"),
+                        (Response::Deny(_), false) => host.tr("Denied from the phone"),
+                        (Response::Deny(_), true) => host.tr("Denied from Flux"),
+                        _ => result.to_string(),
+                    };
+                    ("shield", trf(host, "Permission: {0}", &[&subj]), outcome)
+                }
+                RequestKind::Questions(_) => {
+                    let outcome = if from_flux {
+                        host.tr("Answered from Flux")
+                    } else {
+                        host.tr("Answered from the phone")
+                    };
+                    (
+                        "chat",
+                        trf(host, "Question in «{0}»", &[&session_title]),
+                        outcome,
+                    )
+                }
+                RequestKind::Plan(_) => {
+                    let outcome = match response {
+                        Response::ApprovePlan(_) => host.tr("Approved"),
+                        Response::KeepPlanning(_) => host.tr("Sent back to planning"),
+                        _ => result.to_string(),
+                    };
+                    (
+                        "plan",
+                        trf(host, "Plan in «{0}»", &[&session_title]),
+                        outcome,
+                    )
+                }
+            };
+            activity::record(bot, host, LogKind::Decision, icon, false, title, outcome);
             finish(bot, host, key, result);
             // The same request's other card (the copy in «Общее», or the topic's).
             let others: Vec<u64> = bot
