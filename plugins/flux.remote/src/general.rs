@@ -120,6 +120,7 @@ pub fn on_answer(bot: &mut Bot, host: &mut dyn Host, tag: &str, result: Result<V
                     bot.store.region_messages.clear();
                     bot.general.shown = None;
                     bot.save(host);
+                    crate::mirror::broadcast_topics(bot, host);
                     welcome(bot, host);
                     sessions_changed(bot, host);
                     check_region(bot, host);

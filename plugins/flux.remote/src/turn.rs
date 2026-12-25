@@ -16,10 +16,12 @@
 use flux_plugin_api::remote::RollbackCheck;
 use serde_json::Value;
 
+use crate::activity;
 use crate::bot::Bot;
 use crate::conversation;
 use crate::host::{Host, trf};
 use crate::keys::{self, Kind};
+use crate::model::LogKind;
 use crate::render;
 use crate::telegram::{self, Button, CallbackQuery, Keyboard, TgError};
 use crate::transport::{Lane, Module, Purpose};
@@ -135,8 +137,33 @@ pub fn on_press(
         "yes" => {
             bot.answer_press(host, query, None);
             let note = match host.rollback(&session, turn) {
-                Ok(()) => host.tr("↩️ Rolled back"),
-                Err(err) => trf(host, "Can't roll back: {0}", &[&err]),
+                Ok(()) => {
+                    let log_title = host.tr("Turn rollback");
+                    let log_outcome = host.tr("Rolled back");
+                    activity::record(
+                        bot,
+                        host,
+                        LogKind::Command,
+                        "rollback",
+                        false,
+                        log_title,
+                        log_outcome,
+                    );
+                    host.tr("↩️ Rolled back")
+                }
+                Err(err) => {
+                    let log_title = host.tr("Turn rollback");
+                    activity::record(
+                        bot,
+                        host,
+                        LogKind::Failure,
+                        "warning",
+                        true,
+                        log_title,
+                        render::cut(&err, 80),
+                    );
+                    trf(host, "Can't roll back: {0}", &[&err])
+                }
             };
             edit(
                 bot,

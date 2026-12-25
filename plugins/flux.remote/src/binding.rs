@@ -20,12 +20,12 @@ use serde_json::Value;
 
 use crate::bot::{Bot, StatusLine};
 use crate::host::{Host, trf};
-use crate::model::{Connection, ToService, ToWindow};
+use crate::model::{Connection, LogKind, ToService, ToWindow};
 use crate::render;
 use crate::store::{Owner, Store};
 use crate::telegram::{self, Me, Message, TgError};
 use crate::transport::{Lane, Module, Purpose};
-use crate::{awake, commands, general};
+use crate::{activity, awake, commands, general, mirror};
 
 /// The secret setting with the bot's token.
 pub const TOKEN: &str = "token";
@@ -97,6 +97,11 @@ pub fn on_answer(bot: &mut Bot, host: &mut dyn Host, tag: &str, result: Result<V
             let topics = me.has_topics_enabled;
             bot.me = Some(me);
             bot.save(host);
+            host.broadcast(&ToWindow::BotInfo {
+                title: bot.bot_title(),
+                username: bot.bot_name(),
+                owner: bot.store.owner.as_ref().map(|o| o.name.clone()),
+            });
             if topics {
                 connect(bot, host);
             } else {
@@ -236,6 +241,17 @@ pub fn on_message(bot: &mut Bot, host: &mut dyn Host, message: &Message) -> bool
     bot.save(host);
     let online = online(bot);
     set(bot, host, online);
+    let log_title = host.tr("Bot linked");
+    let log_outcome = host.tr("To your Telegram");
+    activity::record(
+        bot,
+        host,
+        LogKind::Command,
+        "lock",
+        false,
+        log_title,
+        log_outcome,
+    );
     delete_start_topic(bot, host, from.id, message);
     general::bound(bot, host);
     commands::publish(bot, host);
@@ -320,14 +336,20 @@ pub fn on_window(bot: &mut Bot, host: &mut dyn Host, _window: Option<u64>, messa
                 set(bot, host, online);
             }
         }
-        ToService::Unbind => unbind(bot, host),
+        ToService::Unbind => unbind_from(bot, host, true),
         ToService::CheckAgain => start(bot, host),
+        _ => {}
     }
 }
 
 /// Forgets the owner, «Общее» and the topics (they are that chat's); a new code. The old chat's
 /// «/» menu goes. «Unbind» in Flux's settings, or `/settings` → «Привязка» in the chat.
 pub fn unbind(bot: &mut Bot, host: &mut dyn Host) {
+    let from_flux = bot.mirror.local_origin;
+    unbind_from(bot, host, from_flux);
+}
+
+fn unbind_from(bot: &mut Bot, host: &mut dyn Host, from_flux: bool) {
     if let Some(chat) = bot.chat() {
         bot.call(
             host,
@@ -344,6 +366,7 @@ pub fn unbind(bot: &mut Bot, host: &mut dyn Host) {
     };
     general::forget(bot);
     crate::flows::forget(bot);
+    mirror::forget(bot, host);
     // The old chat's new chats, drafts and buttons go with it (their timers then find nothing).
     bot.newchat = Default::default();
     bot.conversation = Default::default();
@@ -355,6 +378,22 @@ pub fn unbind(bot: &mut Bot, host: &mut dyn Host) {
     } else {
         bot.save(host);
     }
+    bot.broadcast_sessions(host);
+    let outcome = if from_flux {
+        host.tr("From Flux")
+    } else {
+        host.tr("From the phone")
+    };
+    let log_title = host.tr("Bot unlinked");
+    activity::record(
+        bot,
+        host,
+        LogKind::Command,
+        "lock",
+        false,
+        log_title,
+        outcome,
+    );
     let connection = match bot.connection {
         Connection::Ready { .. } => online(bot),
         ref other => other.clone(),

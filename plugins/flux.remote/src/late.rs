@@ -20,9 +20,11 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
+use crate::activity;
 use crate::bot::Bot;
 use crate::host::Host;
 use crate::keys::{self, Kind};
+use crate::model::LogKind;
 use crate::render::{self, escape};
 use crate::telegram::{self, Button, CallbackQuery, Message, TgError};
 use crate::transport::{Lane, Module, Purpose};
@@ -137,6 +139,22 @@ pub fn flush(bot: &mut Bot, host: &mut dyn Host) {
                 "This came while Flux was closed and wasn't run.",
                 "{0} messages came while Flux was closed and weren't run.",
             );
+            let title = counted(
+                host,
+                held.messages.len(),
+                "A message came while Flux was closed",
+                "{0} messages came while Flux was closed",
+            );
+            let log_outcome = host.tr("Not run");
+            activity::record(
+                bot,
+                host,
+                LogKind::Command,
+                "clock",
+                false,
+                title,
+                log_outcome,
+            );
             let call = telegram::send_message(chat, Some(thread), &escape(&note), None);
             bot.call(host, call, Lane::Topic(thread), Purpose::none());
             crate::conversation::sent_to_topic(bot, host, thread);
@@ -222,6 +240,18 @@ pub fn on_press(bot: &mut Bot, host: &mut dyn Host, query: &CallbackQuery, key: 
     };
     let call = telegram::edit_text(chat, pressed.message_id, &escape(&result), None);
     bot.call(host, call, lane, Purpose::new(Module::Late, "edit"));
+    let title = counted(
+        host,
+        held.messages.len(),
+        "A message came while Flux was closed",
+        "{0} messages came while Flux was closed",
+    );
+    let outcome = if run {
+        host.tr("Run after asking")
+    } else {
+        host.tr("Not run")
+    };
+    activity::record(bot, host, LogKind::Command, "clock", false, title, outcome);
     if run {
         for message in joined(held.messages) {
             bot.route(host, &message);

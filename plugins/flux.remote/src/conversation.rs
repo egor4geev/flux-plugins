@@ -36,8 +36,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use flux_plugin_api::remote::{AgentImage, Session, SessionState, Steps, TextUpdate, TurnSummary};
 use serde_json::Value;
 
+use crate::activity;
 use crate::bot::Bot;
 use crate::host::{Host, trf};
+use crate::mirror;
+use crate::model::LogKind;
 use crate::render;
 use crate::telegram::{self, Message, StoppedGeneration, TgError};
 use crate::transport::{Lane, Module, Purpose};
@@ -82,6 +85,13 @@ pub struct State {
     no_rich: bool,
 }
 
+impl State {
+    /// Whether `draft_id` still belongs to an active streaming draft (not yet finished or stopped).
+    pub fn has_live_draft(&self, draft_id: i64) -> bool {
+        self.live.values().any(|live| live.draft == draft_id)
+    }
+}
+
 /// A draft shown in a session's topic.
 struct Live {
     thread: i64,
@@ -124,9 +134,28 @@ pub fn send(
     words: &str,
     images: &[String],
 ) {
+    let session_title = bot
+        .store
+        .topic_by_session(session)
+        .map(|t| t.title.clone())
+        .filter(|t| !t.trim().is_empty())
+        .or_else(|| bot.sessions.get(session).map(crate::general::title_of))
+        .unwrap_or_else(|| host.tr("Untitled session"));
     match host.send(session, words, images) {
         Ok(()) => {
             bot.conversation.stopped.remove(session);
+            let agent = bot.session_agent_or(host, session);
+            let log_title = trf(host, "Message to «{0}»", &[&session_title]);
+            let log_outcome = trf(host, "Delivered to {0}", &[&agent]);
+            activity::record(
+                bot,
+                host,
+                LogKind::Command,
+                "chat",
+                false,
+                log_title,
+                log_outcome,
+            );
             think(bot, host, session);
         }
         Err(err) => {
@@ -136,6 +165,16 @@ pub fn send(
             } else {
                 trf(host, "Couldn't send it to {0}: {1}", &[&agent, &err])
             };
+            let log_title = trf(host, "Message to «{0}»", &[&session_title]);
+            activity::record(
+                bot,
+                host,
+                LogKind::Failure,
+                "warning",
+                true,
+                log_title,
+                render::cut(&err, 80),
+            );
             send_note(bot, host, thread, &render::escape(&note));
         }
     }
@@ -375,6 +414,7 @@ pub fn on_turn_end(bot: &mut Bot, host: &mut dyn Host, session: &str, summary: &
             .insert(session.to_string(), message);
         send_final(bot, host, thread, &live.text);
     }
+    mirror::clear_draft(bot, host, thread);
     // A group of steps nothing came after.
     if let Some(open) = bot.conversation.steps_open.remove(session) {
         send_steps(bot, host, session, thread, &open);
@@ -489,6 +529,25 @@ fn stop_live(bot: &mut Bot, host: &mut dyn Host, session: &str, live: Option<Liv
     else {
         return;
     };
+    mirror::clear_draft(bot, host, thread);
+    let session_title = bot
+        .store
+        .topic_by_session(session)
+        .map(|t| t.title.clone())
+        .filter(|t| !t.trim().is_empty())
+        .or_else(|| bot.sessions.get(session).map(crate::general::title_of))
+        .unwrap_or_else(|| host.tr("Untitled session"));
+    let log_title = trf(host, "Stop in «{0}»", &[&session_title]);
+    let log_outcome = host.tr("Interrupted");
+    activity::record(
+        bot,
+        host,
+        LogKind::Command,
+        "stop",
+        false,
+        log_title,
+        log_outcome,
+    );
     let (message, text) = live
         .map(|live| (live.message, live.text))
         .unwrap_or_default();

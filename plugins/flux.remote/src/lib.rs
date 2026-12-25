@@ -19,6 +19,7 @@
 //!   the phone), [`task`] («From a task» in a new chat);
 //! - [`model`] — the messages between the service and the windows.
 
+mod activity;
 mod awake;
 mod binding;
 mod bot;
@@ -32,6 +33,7 @@ mod inbox;
 mod keys;
 mod late;
 mod menu;
+mod mirror;
 mod model;
 mod newchat;
 mod render;
@@ -43,6 +45,7 @@ mod telegram;
 mod testing;
 mod transport;
 mod turn;
+mod ui;
 mod window;
 
 use flux_plugin_api::{CommandContext, Event, Plugin, register_plugin, service};
@@ -53,7 +56,7 @@ use crate::window::Window;
 
 enum Instance {
     Service(Box<Bot>),
-    Window(Window),
+    Window(Box<Window>),
 }
 
 struct FluxRemote {
@@ -65,7 +68,7 @@ impl Plugin for FluxRemote {
         let instance = if service::is_service() {
             Instance::Service(Box::new(Bot::new(&SdkHost)))
         } else {
-            Instance::Window(Window::default())
+            Instance::Window(Box::default())
         };
         FluxRemote { instance }
     }

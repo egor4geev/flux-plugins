@@ -18,9 +18,11 @@ use flux_plugin_api::automation::{
 };
 use serde_json::Value;
 
+use crate::activity;
 use crate::bot::Bot;
 use crate::host::{Host, trf};
 use crate::keys::{self, Kind};
+use crate::model::LogKind;
 use crate::render::{cut, escape};
 use crate::telegram::{self, Button, CallbackQuery, Keyboard, Message, TgError};
 use crate::transport::{Lane, Module, Purpose};
@@ -336,6 +338,12 @@ pub fn on_general_message(bot: &mut Bot, host: &mut dyn Host, message: &Message)
         return true;
     }
     let label = format!("✓ {}", host.tr("Edited and sent"));
+    let flow_name = bot
+        .flows
+        .approvals
+        .get(&approval_id)
+        .map(|card| card.item.flow_name.clone())
+        .unwrap_or_default();
     if let Some(card) = bot.flows.approvals.get_mut(&approval_id) {
         card.item.draft_text = text;
         card.resolved = true;
@@ -353,6 +361,17 @@ pub fn on_general_message(bot: &mut Bot, host: &mut dyn Host, message: &Message)
             );
         }
     }
+    let log_title = trf(host, "Approval: «{0}»", &[&flow_name]);
+    let log_outcome = host.tr("Edited and sent");
+    activity::record(
+        bot,
+        host,
+        LogKind::Decision,
+        "flows",
+        false,
+        log_title,
+        log_outcome,
+    );
     let done = format!("✓ {}", host.tr("Edited and sent"));
     bot.call(
         host,
@@ -370,6 +389,7 @@ pub fn on_press(bot: &mut Bot, host: &mut dyn Host, query: &CallbackQuery, key: 
             Ok(()) => {
                 let toast = host.tr("All automations stopped");
                 bot.answer_press(host, query, Some(&toast));
+                activity::record(bot, host, LogKind::Command, "flows", false, "/flows", toast);
                 refresh_query_status(bot, host, query);
             }
             Err(err) => bot.answer_press(host, query, Some(&err)),
@@ -378,6 +398,7 @@ pub fn on_press(bot: &mut Bot, host: &mut dyn Host, query: &CallbackQuery, key: 
             Ok(()) => {
                 let toast = host.tr("Automations resumed");
                 bot.answer_press(host, query, Some(&toast));
+                activity::record(bot, host, LogKind::Command, "flows", false, "/flows", toast);
                 refresh_query_status(bot, host, query);
             }
             Err(err) => bot.answer_press(host, query, Some(&err)),
@@ -523,6 +544,12 @@ fn resolve_approval_press(
     };
     bot.answer_press(host, query, Some(&label));
     bot.flows.approval_keys.remove(&key);
+    let flow_name = bot
+        .flows
+        .approvals
+        .get(&approval_id)
+        .map(|card| card.item.flow_name.clone())
+        .unwrap_or_default();
     let html = if let Some(card) = bot.flows.approvals.get_mut(&approval_id) {
         card.resolved = true;
         card.resolved_label = Some(label.clone());
@@ -530,6 +557,21 @@ fn resolve_approval_press(
     } else {
         escape(&label)
     };
+    let outcome = if approve {
+        host.tr("Sent")
+    } else {
+        host.tr("Declined")
+    };
+    let log_title = trf(host, "Approval: «{0}»", &[&flow_name]);
+    activity::record(
+        bot,
+        host,
+        LogKind::Decision,
+        "flows",
+        false,
+        log_title,
+        outcome,
+    );
     edit_query(bot, host, query, &html, None);
 }
 
@@ -578,12 +620,33 @@ fn resolve_digest_press(
     };
     bot.answer_press(host, query, Some(&label));
     bot.flows.digest_keys.remove(&key);
+    let digest_title = bot
+        .flows
+        .digests
+        .get(&digest_id)
+        .map(|card| card.title.clone())
+        .unwrap_or_default();
     let html = if let Some(card) = bot.flows.digests.get_mut(&digest_id) {
         card.resolved = true;
         notice_html("📬", &card.title, &card.body, Some(&label))
     } else {
         escape(&label)
     };
+    let outcome = if process {
+        host.tr("Processed")
+    } else {
+        host.tr("Hidden")
+    };
+    let log_title = trf(host, "Digest: «{0}»", &[&digest_title]);
+    activity::record(
+        bot,
+        host,
+        LogKind::Decision,
+        "flows",
+        false,
+        log_title,
+        outcome,
+    );
     edit_query(bot, host, query, &html, None);
 }
 

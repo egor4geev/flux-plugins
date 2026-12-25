@@ -63,6 +63,8 @@ pub trait Host {
     /// Writes a key; none — removes it.
     fn save(&mut self, key: &str, value: Option<&Value>);
     fn secret(&self, key: &str) -> Option<String>;
+    /// Writes or removes a secret (`None` removes it).
+    fn set_secret(&mut self, key: &str, value: Option<&str>) -> Result<(), String>;
     fn setting(&self, key: &str) -> Option<Value>;
     /// Writes one of the plugin's settings, as the user would on its page (`/settings`); Flux
     /// doesn't tell the plugin `settings-changed` about its own write.
@@ -78,6 +80,8 @@ pub trait Host {
     fn utc_offset(&self, at: i64) -> i32;
     /// Tells every window's instance.
     fn broadcast(&mut self, message: &ToWindow);
+    /// Tells one window's instance.
+    fn send_to(&mut self, window: u64, message: &ToWindow);
 
     // --- Agents for remote work ---
     /// Every registered coding agent in Flux (enabled/ready/default state).
@@ -232,6 +236,13 @@ impl Host for SdkHost {
         flux_plugin_api::secrets::get(key).filter(|secret| !secret.trim().is_empty())
     }
 
+    fn set_secret(&mut self, key: &str, value: Option<&str>) -> Result<(), String> {
+        match value {
+            Some(secret) => flux_plugin_api::secrets::set(key, secret),
+            None => flux_plugin_api::secrets::remove(key),
+        }
+    }
+
     fn setting(&self, key: &str) -> Option<Value> {
         flux_plugin_api::setting(key)
     }
@@ -266,6 +277,10 @@ impl Host for SdkHost {
 
     fn broadcast(&mut self, message: &ToWindow) {
         let _ = flux_plugin_api::service::broadcast_json(message);
+    }
+
+    fn send_to(&mut self, window: u64, message: &ToWindow) {
+        let _ = flux_plugin_api::service::send_json_to(window, message);
     }
 
     fn agents(&mut self) -> Vec<AgentInfo> {
