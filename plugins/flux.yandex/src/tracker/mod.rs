@@ -1,5 +1,6 @@
-//! Tracker: the window on the right (lists of tasks; a task's card with its fields, links,
-//! comments and history, and a button per Claude action of the settings), taking a task to work and
+//! Tracker: the window on the left (lists of tasks; a task's card with its fields, links,
+//! comments and history, and a button per agent action of the settings), the same card in a tab of
+//! the editor, taking a task to work and
 //! the active task, Open Task (⌥⇧N), news by polling, links to tasks.
 //!
 //! The author's concept (2026-10-14): the card shows links, comments and history; the actions of
@@ -7,8 +8,10 @@
 //! first in one click — the status, the branch, the task's tabs, the timer, as the `work-*`
 //! settings say, no dialog — then Claude gets its prompt filled from the card at once.
 //!
-//! - [`window`] — the window: what it shows and its input; the filter and status pickers.
-//! - [`edit`] — changing the task's fields from its card: pickers under the properties, forms.
+//! - [`list`] — the list: its filter, its reading and its view; [`open_task`] — the search over it
+//!   and Open Task's picker; [`card`] — the open tasks and where they show; [`card_view`] — how a
+//!   task looks; [`input`] — the clicks and the menus.
+//! - [`changes`] — a change as Tracker takes it; [`edit`] — changing the task's fields from its card: pickers under the properties, forms.
 //! - [`work`] — the actions, taking to work, the active task and its timer, Close and Log Time.
 //! - [`source`] — the task source (API 0.6): the user's tasks for another plugin — the bot on the
 //!   phone — and its runs of the actions, asking nothing.
@@ -17,23 +20,32 @@
 
 pub mod actions;
 pub mod api;
+mod card;
+pub(crate) mod card_view;
+mod changes;
 mod edit;
 pub mod facts;
 pub mod fields;
+mod input;
 mod links;
+mod list;
 pub mod model;
+mod open_task;
 pub(crate) mod poll;
 mod source;
 mod sync;
-mod window;
 pub(crate) mod work;
 
 use std::collections::HashMap;
 
 use flux_plugin_api::automation::{self, TriggerSubscription};
+use flux_plugin_api::host::ui;
+use flux_plugin_api::view::set_view;
 use flux_plugin_api::{CommandContext, Event};
 
-use crate::auth::Auth;
+use crate::Intent;
+use crate::auth::{Auth, Entry};
+use crate::board::model::Me;
 use crate::cache::Cache;
 use crate::client;
 use model::{
@@ -42,7 +54,9 @@ use model::{
 
 /// The window of the manifest.
 pub const WINDOW: &str = "tracker";
-/// Storage: the card shows every field of the task (true by default) or only the main ones.
+/// The window of the manifest whose tabs are tasks: `task/TRACK-142`.
+const TASK: &str = "task";
+/// Storage: the card shows every field of the task, or only the main ones (by default).
 const ALL_FIELDS: &str = "card.all-fields";
 
 /// What the list shows.
@@ -65,6 +79,10 @@ enum PickerPurpose {
     Status(String),
     /// The active task's menu.
     TaskMenu,
+    /// The menu of the window's header, over the list.
+    WindowMenu,
+    /// The menu of a task's card.
+    CardMenu(String),
     /// A property of the card being changed.
     Field {
         task: String,
@@ -100,13 +118,21 @@ enum Asked {
 pub struct Tracker {
     // The window.
     shown: bool,
-    card: Option<window::Card>,
+    /// The title of the window's header: the task's key over its card.
+    titled: String,
     filter: Filter,
-    list: window::List,
-    /// The comment being typed in the card.
-    draft: String,
+    list: list::List,
+    /// The search over the list.
+    typed: open_task::Typed,
+    /// The open tasks by their keys, and where they show.
+    cards: HashMap<String, card::Card>,
+    places: card::Places,
+    /// What the menus asked of the other parts.
+    intents: Vec<Intent>,
     // Background knowledge.
     me: Option<Myself>,
+    /// The ids the user goes by in tasks.
+    my_ids: Me,
     /// When `me` was read (unix seconds).
     me_saved: i64,
     queues: Vec<Queue>,
@@ -161,11 +187,15 @@ impl Tracker {
     pub fn new() -> Self {
         Tracker {
             shown: false,
-            card: None,
+            titled: String::new(),
             filter: flux_plugin_api::storage::get("filter").unwrap_or(Filter::Mine),
-            list: window::List::default(),
-            draft: String::new(),
+            list: list::List::default(),
+            typed: open_task::Typed::default(),
+            cards: HashMap::new(),
+            places: card::Places::default(),
+            intents: Vec::new(),
             me: None,
+            my_ids: Me::default(),
             me_saved: 0,
             queues: Vec::new(),
             queues_saved: 0,
@@ -189,7 +219,7 @@ impl Tracker {
             components: HashMap::new(),
             field_meta: None,
             local_fields: HashMap::new(),
-            all_fields: flux_plugin_api::storage::get(ALL_FIELDS).unwrap_or(true),
+            all_fields: flux_plugin_api::storage::get(ALL_FIELDS).unwrap_or(false),
             agents: actions::Agents::default(),
             favorite_button: (String::new(), "agents".to_string()),
             trigger_subs: Vec::new(),
@@ -253,11 +283,13 @@ impl Tracker {
             links::clear();
         }
         self.render(auth);
+        self.read_tabs(auth);
     }
 
     /// Forgets what was known of the account.
     fn forget(&mut self) {
         self.me = None;
+        self.my_ids = Me::default();
         self.me_saved = 0;
         self.queues.clear();
         self.queues_saved = 0;
@@ -269,12 +301,13 @@ impl Tracker {
         self.field_meta = None;
         self.local_fields.clear();
         self.poll.reset();
-        self.list = window::List {
+        self.list = list::List {
             stale: true,
             generation: self.list.generation + 1,
-            ..window::List::default()
+            ..list::List::default()
         };
-        self.card = None;
+        self.typed = open_task::Typed::default();
+        self.forget_cards();
         self.news_stamp = None;
         self.news_seen = 0;
         links::clear();
@@ -332,15 +365,12 @@ impl Tracker {
         match event {
             // Shown (again — Flux repeats it for a window open at the start): what's there shows
             // at once; the list is read in the background only if it isn't fresh.
-            Event::ToolWindowShown(window) if window == WINDOW => {
-                self.shown = true;
-                self.render(auth);
-                if self.card.is_none() && self.list_due(crate::time::now()) {
-                    self.queue_list_first();
-                }
+            Event::ToolWindowShown(window) if self.owns_window(&window) => {
+                self.window_shown(&window, auth)
             }
-            Event::ToolWindowHidden(window) if window == WINDOW => self.shown = false,
-            Event::Ui(input) if input.window == WINDOW => self.on_ui(input, auth),
+            Event::ToolWindowHidden(window) => self.window_hidden(&window),
+            Event::TabClosed(window) => self.tab_closed(&window),
+            Event::Ui(input) if self.owns_window(&input.window) => self.on_ui(input, auth),
             Event::PickerQuery((id, query)) => {
                 if matches!(self.pickers.get(&id), Some(PickerPurpose::OpenTask)) {
                     self.open_task_query(id, &query, auth);
@@ -369,34 +399,51 @@ impl Tracker {
             Event::Timer(id) if self.chain.timer() == Some(id) => self.run_step(auth),
             Event::Timer(id) if self.work.tick_timer() == Some(id) => {
                 self.work.tick();
-                if self.shown {
-                    self.render(auth);
-                }
+                self.render(auth);
             }
+            Event::Timer(id) if self.typed.timer() == Some(id) => self.search_now(auth),
             Event::LinkActivated((_, text)) => self.open_card(&text.to_ascii_uppercase(), auth),
             Event::LinkHovered((request, _, text)) => self.describe_link(request, &text, auth),
             _ => {}
         }
     }
 
-    /// The task's card in the Tracker window, shown (the board's click, a link, a notification).
-    pub fn open_card(&mut self, key: &str, auth: &Auth) {
-        self.card = Some(window::Card::new(key));
-        self.draft.clear();
-        flux_plugin_api::host::ui::show(WINDOW);
-        self.shown = true;
-        self.render(auth);
-        self.load_card(key, auth);
-        self.render(auth);
+    /// Shows the content of what is in sight: the window, the tasks' tabs.
+    pub fn render(&mut self, auth: &Auth) {
+        if self.shown {
+            self.draw(auth);
+        }
+        for key in &self.places.shown {
+            set_view(&card::tab_window(key), self.tab_view(key, auth));
+        }
+    }
+
+    /// Sends the window's content, shown or not: at the start the cached list is there before
+    /// the window opens.
+    fn draw(&mut self, auth: &Auth) {
+        let ready = auth.entry() == Entry::Ready;
+        let side = self.places.side.clone().filter(|_| ready);
+        let (title, root) = match side {
+            Some(key) => (key.clone(), self.side_view(&key)),
+            None => (String::new(), self.list_view(auth)),
+        };
+        if self.titled != title {
+            ui::set_title(WINDOW, &title);
+            self.titled = title;
+        }
+        set_view(WINDOW, root);
+    }
+
+    /// What the menus asked of the other parts since the last call.
+    pub fn take_intents(&mut self) -> Vec<Intent> {
+        std::mem::take(&mut self.intents)
     }
 
     /// Available coding agents or the default agent changed: asked again, the card re-rendered if
     /// open.
     pub fn agents_changed(&mut self, auth: &Auth) {
         self.read_agents();
-        if self.shown && self.card.is_some() {
-            self.render(auth);
-        }
+        self.render(auth);
     }
 
     /// The favorite action (`actions`, `favorite`; else the first one) on the task: the board's
@@ -428,10 +475,6 @@ impl Tracker {
         std::mem::take(&mut self.changed)
     }
 
-    fn card_key(&self) -> Option<String> {
-        self.card.as_ref().map(|card| card.key.clone())
-    }
-
     fn no_active_task(&self) {
         flux_plugin_api::notify::info(&flux_plugin_api::tr(
             "No task is in work: open one with ⌥⇧N",
@@ -444,7 +487,7 @@ impl Tracker {
         key: &str,
         auth: &Auth,
     ) -> Result<(Issue, Vec<IssueLink>, Vec<Comment>), client::ClientError> {
-        if let Some(card) = self.card.as_ref().filter(|card| card.key == key)
+        if let Some(card) = self.cards.get(key)
             && let Some(issue) = &card.issue
         {
             return Ok((issue.clone(), card.links.clone(), card.comments.clone()));

@@ -16,16 +16,13 @@ use flux_plugin_api::git::{self, Branch};
 use flux_plugin_api::picker::{self, Picker};
 use flux_plugin_api::tasks::{self, TaskStarted};
 use flux_plugin_api::{agent, agents, contexts, log, notify, status, storage, timers};
-#[cfg(not(test))]
-use flux_plugin_api::{tr, trf};
 use serde::{Deserialize, Serialize};
 
 use super::actions::{self, Action, Agents, Mode, PromptData};
-#[cfg(test)]
-use super::facts::{tr, trf};
 use super::model::{Comment, Issue, IssueLink, Transition};
 use super::{Asked, PickerPurpose, Tracker, api, open_in_browser};
 use crate::auth::Auth;
+use crate::i18n::{tr, trf};
 use crate::settings::{
     BRANCH_TEMPLATE, COMMIT_TEMPLATE, OFFER_WORKLOG, WORK_BRANCH, WORK_CONTEXT, WORK_STATUS,
     WORK_TIMER,

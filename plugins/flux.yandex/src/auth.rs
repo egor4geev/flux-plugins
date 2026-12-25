@@ -23,7 +23,7 @@ mod signin;
 use std::cell::Cell;
 use std::time::Duration;
 
-use flux_plugin_api::dialog::Values;
+use flux_plugin_api::dialog::{Ask, Values};
 use flux_plugin_api::host::commands;
 use flux_plugin_api::notify::Notice;
 use flux_plugin_api::settings::Tone;
@@ -36,6 +36,7 @@ use serde::{Deserialize, Serialize};
 pub use orgs::Organization;
 
 use crate::client::ClientError;
+use crate::entry;
 use crate::settings::{ACCOUNT_STATUS, ORGANIZATION_STATUS};
 use crate::tracker::api;
 
@@ -143,8 +144,22 @@ struct Session {
     account: Option<Account>,
 }
 
+/// Where the sign-in is, for the windows ([`crate::entry`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Entry {
+    /// Nobody signed in; why the last try failed.
+    Out(Option<String>),
+    /// The browser is out.
+    Browser,
+    /// Signed in, the organization isn't known.
+    NoOrganization,
+    Ready,
+}
+
 /// What an open dialog asks.
 enum Question {
+    /// Sign Out from the window's menu.
+    SignOut,
     /// Other Ways to Sign In: the buttons of the ways.
     OtherWays,
     /// A pasted OAuth token.
@@ -191,6 +206,8 @@ pub struct Auth {
     expiry_told: bool,
     rejected_told: Cell<bool>,
     changed: bool,
+    /// Why the last try to sign in failed.
+    trouble: Option<String>,
 }
 
 impl Auth {
@@ -211,6 +228,7 @@ impl Auth {
             expiry_told: false,
             rejected_told: Cell::new(false),
             changed: false,
+            trouble: None,
         }
     }
 
@@ -264,6 +282,64 @@ impl Auth {
             (CHECK_CONNECTION, _) => self.check_connection(),
             _ => {}
         }
+    }
+
+    /// Where the sign-in is.
+    pub fn entry(&self) -> Entry {
+        match (self.credentials().is_some(), &self.pending) {
+            (true, _) if self.organization.is_some() => Entry::Ready,
+            (true, _) => Entry::NoOrganization,
+            (false, Some(_)) => Entry::Browser,
+            (false, None) => Entry::Out(self.trouble.clone()),
+        }
+    }
+
+    /// A button of [`crate::entry`] pressed in a window; whether it was one.
+    pub fn press(&mut self, button: &str) -> bool {
+        match button {
+            entry::SIGN_IN => self.sign_in_with_flux(),
+            entry::OTHER_WAYS => self.ask_other_ways(false),
+            entry::CANCEL => self.cancel_sign_in(),
+            entry::ORGANIZATION => self.change_organization(),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Sign Out from the window's menu, next to the harmless items: asked first.
+    pub fn ask_sign_out(&mut self) {
+        let id = Ask::warning(&tr("Sign Out of Yandex?"))
+            .message(&tr(
+                "Your tasks and boards leave Flux until you sign in again.",
+            ))
+            .primary(&tr("Sign Out"))
+            .cancel(&tr("Cancel"))
+            .send();
+        self.asked.push((id, Question::SignOut));
+    }
+
+    /// Check Connection from the window's menu: the answer comes as a notification, the settings
+    /// page isn't in sight.
+    pub fn check_and_tell(&mut self) {
+        if self.organization.is_none() {
+            return self.check_connection();
+        }
+        match self.check() {
+            Ok(()) => {
+                let line = self.account_line().map(|(line, _)| line);
+                flux_plugin_api::notify::success(&line.unwrap_or_default());
+            }
+            Err(err) => {
+                let words = err.message();
+                flux_plugin_api::notify::warning(&tr("Tracker didn't let you in"), Some(&words));
+            }
+        }
+    }
+
+    /// Why signing in didn't work: on the settings page, and in the windows.
+    fn tell(&mut self, text: &str, tone: Tone) {
+        page::status(ACCOUNT_STATUS, text, tone);
+        self.trouble = Some(text.to_string());
     }
 
     /// The event is the account's: the plugin's server (the browser's return), its timers, its
@@ -476,6 +552,7 @@ impl Auth {
         };
         storage::set(SESSION, &self.session);
         self.checked = None;
+        self.trouble = None;
         self.refresh_failed = false;
         self.expiry_told = false;
         self.rejected_told.set(false);
@@ -508,6 +585,7 @@ impl Auth {
         self.token = None;
         self.pasted = None;
         self.iam = None;
+        self.trouble = None;
         self.session = Session::default();
         self.checked = None;
         // The organization stays: a sign-in again finds it in the list, or asks.

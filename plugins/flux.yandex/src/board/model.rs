@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::tracker::model::{Issue, Named};
+use crate::tracker::model::{Issue, Named, StatusKind};
 
 /// A board as `GET /v3/boards` lists it.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
@@ -58,6 +58,13 @@ pub struct Column {
 impl Column {
     pub fn key(&self) -> String {
         id_text(&self.id)
+    }
+
+    /// What its statuses are, by the first of them.
+    fn kind(&self) -> StatusKind {
+        self.statuses.first().map_or(StatusKind::New, |status| {
+            StatusKind::of(&status.key_or_id())
+        })
     }
 
     /// The column takes tasks in `status`: by the status's key, else its id, else its name.
@@ -199,6 +206,8 @@ pub struct Lane {
     /// The column's key; [`OTHER`] for the tasks no column takes.
     pub key: String,
     pub name: String,
+    /// What its statuses are: the color of its mark.
+    pub kind: StatusKind,
     pub tasks: Vec<Issue>,
 }
 
@@ -214,6 +223,7 @@ pub fn arrange(columns: &[Column], tasks: &[Issue], other: &str) -> Vec<Lane> {
         .map(|column| Lane {
             key: column.key(),
             name: column.name.clone(),
+            kind: column.kind(),
             tasks: Vec::new(),
         })
         .collect();
@@ -232,6 +242,7 @@ pub fn arrange(columns: &[Column], tasks: &[Issue], other: &str) -> Vec<Lane> {
         lanes.push(Lane {
             key: OTHER.to_string(),
             name: other.to_string(),
+            kind: StatusKind::New,
             tasks: rest,
         });
     }

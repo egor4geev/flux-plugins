@@ -1,39 +1,16 @@
-//! What a task's card says about it, pure so tests read it: the board's cards (their tags and
-//! foot) and the Tracker card's fields. On a board a card answers "what is it, how urgent, who has
-//! it": the priority unless it's the usual one, whether the task waits for the user's reply, a
-//! deadline and how near it is, story points, the task's tags; the foot names the type and the
-//! assignee — not the user, whose name would sit on every card of their board.
+//! What a task's card says about it, pure so tests read it: the board's cards and the Tracker
+//! card's fields. On a board a card answers "what is it, how urgent, who has it": an arrow for a
+//! priority that isn't the usual one, a deadline and how near it is, whether the task waits for the
+//! user's reply, story points.
 
 use flux_plugin_api::view::Tone;
-#[cfg(not(test))]
-use flux_plugin_api::{tr, trf};
 
 use super::model::{Issue, Named};
+use crate::i18n::{tr, trf};
 use crate::time;
-
-/// The translations are Flux's, asked of the host — in tests on this Mac there is no host: the
-/// English text itself.
-#[cfg(test)]
-pub(super) fn tr(text: &str) -> String {
-    text.to_string()
-}
-
-#[cfg(test)]
-pub(super) fn trf(template: &str, args: &[&dyn std::fmt::Display]) -> String {
-    args.iter()
-        .enumerate()
-        .fold(template.to_string(), |text, (index, arg)| {
-            text.replace(&format!("{{{index}}}"), &arg.to_string())
-        })
-}
 
 /// A day in the user's time: (year, month, day).
 pub type Day = (i64, u32, u32);
-
-/// The most tags a board's card shows: it is narrow, and the task's card has the rest.
-const MAX_CARD_TAGS: usize = 4;
-/// The most of the task's own tags a board's card shows.
-const MAX_OWN_TAGS: usize = 2;
 
 /// A field of the Tracker card: what names it (a property's id — the main editable ones are the ids
 /// [`super::edit`] knows, the others the field's key in the task), its name, its value (empty —
@@ -68,23 +45,17 @@ pub fn priority_tag(priority: &Named) -> Option<(String, Tone)> {
     Some((priority.display.clone(), tone))
 }
 
-/// A deadline as a tag, "until 20 Oct": the error tone once it has passed, the warning tone today
-/// and tomorrow, muted otherwise.
-pub fn deadline_tag(deadline: &str, today: Day, language: &str) -> Option<(String, Tone)> {
-    let (year, month, day) = time::parse_date(deadline)?;
-    let left =
-        time::days_from_civil(year, month, day) - time::days_from_civil(today.0, today.1, today.2);
-    let tone = match left {
-        ..0 => Tone::Error,
-        0 | 1 => Tone::Warning,
-        _ => Tone::Muted,
-    };
-    let date = time::day_month(year, month, day, today.0, language);
-    Some((trf("until {0}", &[&date]), tone))
+/// How urgent the task is, as a sign beside its key: up — more than usual, down — less.
+pub fn priority_arrow(issue: &Issue) -> Option<(&'static str, Tone)> {
+    let (_, tone) = priority_tag(issue.priority.as_ref()?)?;
+    Some(match tone {
+        Tone::Muted => ("↓", Tone::Muted),
+        tone => ("↑", tone),
+    })
 }
 
-/// A deadline on the task's card, where the field's name says what it is: the date, and how near
-/// it is when it's near — "16 Oct · tomorrow", "8 Oct · overdue" (the tones of [`deadline_tag`]).
+/// A deadline: the date, and how near it is when it's near — "16 Oct · tomorrow" (the warning
+/// tone), "8 Oct · overdue" (the error one).
 pub fn deadline_value(deadline: &str, today: Day, language: &str) -> Option<(String, Tone)> {
     let (year, month, day) = time::parse_date(deadline)?;
     let left =
@@ -107,9 +78,8 @@ pub fn points(points: f64) -> String {
     }
 }
 
-/// The tags of a board's card, the loudest first: the priority, the user's reply awaited, the
-/// deadline, story points, then a few of the task's own tags ("+N" for the rest) — at most
-/// [`MAX_CARD_TAGS`].
+/// What matters of a task on a board's card, under its title: the deadline, the user's reply
+/// awaited, story points.
 pub fn card_tags(
     issue: &Issue,
     is_me: impl Fn(&Named) -> bool,
@@ -117,69 +87,23 @@ pub fn card_tags(
     language: &str,
 ) -> Vec<(String, Tone)> {
     let mut tags = Vec::new();
-    if let Some(priority) = issue.priority.as_ref().and_then(priority_tag) {
-        tags.push(priority);
-    }
+    tags.extend(
+        issue
+            .deadline
+            .as_deref()
+            .and_then(|deadline| deadline_value(deadline, today, language))
+            .map(|(date, tone)| match tone {
+                Tone::Normal => (date, Tone::Muted),
+                tone => (date, tone),
+            }),
+    );
     if issue.pending_reply_from.iter().any(&is_me) {
         tags.push((tr("Awaiting your reply"), Tone::Warning));
-    }
-    if let Some(deadline) = issue
-        .deadline
-        .as_deref()
-        .and_then(|deadline| deadline_tag(deadline, today, language))
-    {
-        tags.push(deadline);
     }
     if let Some(story_points) = issue.story_points {
         tags.push((trf("{0} SP", &[&points(story_points)]), Tone::Muted));
     }
-    let own: Vec<&String> = issue
-        .tags
-        .iter()
-        .filter(|tag| !tag.trim().is_empty())
-        .collect();
-    let room = MAX_CARD_TAGS.saturating_sub(tags.len());
-    if room > 0 && !own.is_empty() {
-        let shown = own.len().min(MAX_OWN_TAGS).min(room);
-        let hidden = own.len() - shown;
-        // The "+N" takes a place of its own: one tag fewer when the rest doesn't fit.
-        let shown = if hidden > 0 && shown == room {
-            shown - 1
-        } else {
-            shown
-        };
-        tags.extend(
-            own[..shown]
-                .iter()
-                .map(|tag| (tag.to_string(), Tone::Muted)),
-        );
-        let hidden = own.len() - shown;
-        if hidden > 0 {
-            tags.push((format!("+{hidden}"), Tone::Dim));
-        }
-    }
-    tags.truncate(MAX_CARD_TAGS);
     tags
-}
-
-/// The foot of a board's card: the type, and the assignee unless it's the user — "No assignee"
-/// when nobody has the task.
-pub fn card_foot(issue: &Issue, is_me: impl Fn(&Named) -> bool) -> String {
-    let mut parts = Vec::new();
-    if let Some(kind) = issue
-        .kind
-        .as_ref()
-        .map(|kind| kind.display.as_str())
-        .filter(|kind| !kind.is_empty())
-    {
-        parts.push(kind.to_string());
-    }
-    match &issue.assignee {
-        Some(assignee) if is_me(assignee) => {}
-        Some(assignee) if !assignee.display.is_empty() => parts.push(assignee.display.clone()),
-        _ => parts.push(tr("No assignee")),
-    }
-    parts.join(" · ")
 }
 
 /// The fields of the Tracker card, a line each, in the order a task is read: who has it and how
@@ -383,17 +307,6 @@ mod tests {
     }
 
     #[test]
-    fn a_deadline_is_louder_as_it_nears() {
-        let tag = |date: &str| deadline_tag(date, TODAY, "en").unwrap();
-        assert_eq!(tag("2026-10-20"), ("until 20 Oct".into(), Tone::Muted));
-        assert_eq!(tag("2026-10-16").1, Tone::Warning);
-        assert_eq!(tag("2026-10-15").1, Tone::Warning);
-        assert_eq!(tag("2026-10-08"), ("until 8 Oct".into(), Tone::Error));
-        assert_eq!(tag("2027-01-10").0, "until 10 Jan 2027");
-        assert_eq!(deadline_tag("soon", TODAY, "en"), None);
-    }
-
-    #[test]
     fn a_cards_deadline_is_its_date() {
         let value = |date: &str| deadline_value(date, TODAY, "en").unwrap();
         assert_eq!(value("2026-10-20"), ("20 Oct".into(), Tone::Normal));
@@ -410,7 +323,7 @@ mod tests {
     }
 
     #[test]
-    fn a_cards_tags_loudest_first_and_few() {
+    fn a_boards_card_says_what_matters() {
         let task = issue(json!({
             "key": "DE-2560",
             "priority": {"id": "4", "key": "critical", "display": "Критичный"},
@@ -419,48 +332,23 @@ mod tests {
             "storyPoints": 2.5,
             "tags": ["backend", "bff"],
         }));
-        let tags = card_tags(&task, me, TODAY, "en");
         assert_eq!(
-            tags,
+            card_tags(&task, me, TODAY, "en"),
             vec![
-                ("Критичный".to_string(), Tone::Error),
+                ("14 Oct · overdue".to_string(), Tone::Error),
                 ("Awaiting your reply".to_string(), Tone::Warning),
-                ("until 14 Oct".to_string(), Tone::Error),
                 ("2.5 SP".to_string(), Tone::Muted),
             ]
         );
-        // The usual task: just a couple of its tags and how many more there are.
+        assert_eq!(priority_arrow(&task), Some(("↑", Tone::Error)));
+        // Somebody else's reply, the usual priority: nothing to say.
         let task = issue(json!({
             "key": "DE-2561",
             "priority": {"id": "3", "key": "normal", "display": "Средний"},
             "pendingReplyFrom": [{"id": "1130000063046524", "display": "Игорь"}],
-            "tags": ["backend", "notification-service", "bff", "qa"],
         }));
-        assert_eq!(
-            card_tags(&task, me, TODAY, "en"),
-            vec![
-                ("backend".to_string(), Tone::Muted),
-                ("notification-service".to_string(), Tone::Muted),
-                ("+2".to_string(), Tone::Dim),
-            ]
-        );
-        assert!(card_tags(&issue(json!({"key": "DE-1"})), me, TODAY, "en").is_empty());
-    }
-
-    #[test]
-    fn the_foot_names_someone_else_not_me() {
-        let task = |assignee: Value| {
-            issue(json!({
-                "key": "DE-1",
-                "type": {"id": "2", "key": "task", "display": "Задача"},
-                "assignee": assignee,
-            }))
-        };
-        let mine = task(json!({"id": "8000000000000121", "display": "Егор Юрьевич Агеев"}));
-        assert_eq!(card_foot(&mine, me), "Задача");
-        let theirs = task(json!({"id": "8000000000000017", "display": "Анна Петрова"}));
-        assert_eq!(card_foot(&theirs, me), "Задача · Анна Петрова");
-        assert_eq!(card_foot(&task(Value::Null), me), "Задача · No assignee");
+        assert!(card_tags(&task, me, TODAY, "en").is_empty());
+        assert_eq!(priority_arrow(&task), None);
     }
 
     #[test]

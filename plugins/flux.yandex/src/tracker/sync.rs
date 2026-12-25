@@ -15,6 +15,7 @@ use super::model::{FieldMeta, Issue, Queue};
 use super::poll::{NEWS, News};
 use super::{Tracker, api, links};
 use crate::auth::Auth;
+use crate::board::model::Me;
 use crate::cache::{self, Cache, MAX_FILES};
 use crate::client;
 use crate::time;
@@ -127,6 +128,7 @@ impl Tracker {
     fn load_cached(&mut self) {
         if let Some(saved) = self.cache.load::<Value>(MYSELF) {
             self.me = api::read_myself(&saved.data);
+            self.my_ids = Me::from_myself(&saved.data);
             self.me_saved = saved.saved;
         }
         if let Some(saved) = self.cache.load::<Vec<Queue>>(QUEUES) {
@@ -251,7 +253,7 @@ impl Tracker {
             let now = time::now();
             match step {
                 Step::List => {
-                    if self.shown && self.card.is_none() {
+                    if self.shown && self.places.side.is_none() {
                         if self.list_due(now) {
                             self.load_list(auth);
                             self.render(auth);
@@ -264,6 +266,8 @@ impl Tracker {
                 Step::Myself => match api::myself_value(auth) {
                     Ok(value) => {
                         self.me = api::read_myself(&value);
+                        self.my_ids = Me::from_myself(&value);
+                        self.render(auth);
                         self.me_saved = now;
                         self.cache.save(MYSELF, &value, now);
                     }
@@ -320,7 +324,11 @@ impl Tracker {
                 }
             }
         }
-        if self.shown && self.card.is_none() && self.list_due(now) && !self.chain.has(Step::List) {
+        if self.shown
+            && self.places.side.is_none()
+            && self.list_due(now)
+            && !self.chain.has(Step::List)
+        {
             self.queue(Step::List);
         }
     }

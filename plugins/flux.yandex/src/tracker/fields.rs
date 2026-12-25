@@ -7,15 +7,12 @@
 //! simple to change — a line, a number, a date, a person, one value of a list — can be changed from
 //! the card, as the main ones are.
 
-#[cfg(not(test))]
-use flux_plugin_api::tr;
 use flux_plugin_api::view::Tone;
 use serde_json::Value;
 
-#[cfg(test)]
-use super::facts::tr;
 use super::facts::{Field, points};
 use super::model::{FieldMeta, Issue};
+use crate::i18n::tr;
 use crate::time;
 
 /// Fields the card shows elsewhere: in its header, its main fields, its description, its tabs.

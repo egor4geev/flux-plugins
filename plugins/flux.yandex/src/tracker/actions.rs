@@ -5,14 +5,11 @@
 
 use flux_plugin_api::agents::AgentInfo;
 use flux_plugin_api::tasks::{self, TaskAction};
-#[cfg(not(test))]
-use flux_plugin_api::{tr, trf};
 use serde::Deserialize;
 
-#[cfg(test)]
-use super::facts::{tr, trf};
 use super::model::{Comment, Issue, IssueLink, value_text};
 use crate::client;
+use crate::i18n::{tr, trf};
 use crate::settings;
 use crate::text;
 

@@ -19,19 +19,17 @@
 //! Signed out or without an organization, every query fails with where to sign in.
 
 use flux_plugin_api::tasks::{self, Query, Task, TaskQuery, TaskRun};
-#[cfg(not(test))]
-use flux_plugin_api::{tr, trf};
 
 use super::Tracker;
 use super::actions::{self, PromptData};
 use super::api::{self, Search};
-#[cfg(test)]
-use super::facts::{tr, trf};
+use super::list::my_query;
 use super::model::Issue;
-use super::window::{find_typed, matching, my_query};
+use super::open_task::{find_typed, matching};
 use super::work::Caller;
 use crate::auth::Auth;
 use crate::client::{self, ClientError};
+use crate::i18n::{tr, trf};
 use crate::text as words;
 
 impl Tracker {
@@ -142,7 +140,7 @@ fn search(text: &str, auth: &Auth) -> Result<Vec<Task>, String> {
     let found = if text.trim().is_empty() {
         Vec::new()
     } else {
-        find_typed(auth, text).map_err(|err| err.message())?
+        find_typed(auth, text, api::PICKER_FIELDS).map_err(|err| err.message())?
     };
     Ok(in_open_task_order(&local, &found)
         .into_iter()
@@ -168,7 +166,7 @@ fn listed(issue: &Issue) -> Task {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tracker::window::{Lookup, lookup};
+    use crate::tracker::open_task::{Lookup, lookup};
     use crate::tracker::work::branch_note;
 
     fn issue(key: &str, summary: &str) -> Issue {

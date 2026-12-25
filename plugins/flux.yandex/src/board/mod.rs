@@ -4,7 +4,7 @@
 //! priority, assignee; the active task marked); the toolbar: the board (a menu badge → a picker),
 //! Only Mine, the favorite action's button (the selected card, as the Tracker says it is named),
 //! Refresh, Open in Browser; the tab's title "Board: <name>" (`ui.set-title`). A chosen card opens
-//! in the Tracker window ([`crate::Intent::OpenCard`]); the button takes it to work
+//! in the Tracker window ([`crate::Intent::OpenCard`]); its button takes it to work
 //! ([`crate::Intent::RunFavorite`]). Scrum boards — the current sprint.
 //!
 //! The board loads when its tab shows (`open-board` opens it), refreshes every two minutes while
@@ -26,6 +26,8 @@
 
 pub(crate) mod api;
 mod filter;
+mod load;
+mod menus;
 pub(crate) mod model;
 mod view;
 
@@ -33,17 +35,18 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, SystemTime};
 
 use flux_plugin_api::host::{i18n, system, ui};
-use flux_plugin_api::picker::{self, Picker};
-use flux_plugin_api::{CommandContext, Event, UiEvent, UiInput, log, storage, timers, tr, trf};
+use flux_plugin_api::picker;
+use flux_plugin_api::{CommandContext, Event, UiEvent, UiInput, log, storage, timers, tr};
 use serde_json::Value;
 
 use crate::Intent;
-use crate::auth::Auth;
-use crate::cache::{self, Cache, MAX_FILES};
-use crate::client::{self, ClientError};
+use crate::auth::{Auth, Entry};
+use crate::cache::{self, Cache};
+use crate::client;
 use crate::time;
 use crate::tracker::model::Issue;
 use crate::tracker::poll::{NEWS, News};
+use crate::trouble::Trouble;
 
 use filter::{BoardFilter, Facet, SavedFilter};
 use model::{BoardInfo, Column, Lane, Me, Sprint};
@@ -53,7 +56,7 @@ use view::{Content, Screen};
 pub const OPEN_BOARD: &str = "open-board";
 
 /// The board's window (the manifest's `[[tool-windows]]`, in the editor).
-const WINDOW: &str = "board";
+pub(crate) const WINDOW: &str = "board";
 /// Storage: the board shown last, the favorite boards (keys, in the order added), Only Mine.
 const LAST_BOARD: &str = "board.last";
 const FAVORITES: &str = "board.favorites";
@@ -117,13 +120,15 @@ enum Phase {
     Idle,
     SignedOut,
     Loading,
-    Failed(String),
+    Failed(Trouble),
     NoBoards,
     Ready,
 }
 
 pub struct Board {
     shown: bool,
+    /// Where the sign-in is.
+    entry: Entry,
     phase: Phase,
     boards: Option<Vec<BoardInfo>>,
     current: Option<BoardInfo>,
@@ -146,7 +151,9 @@ pub struct Board {
     timer: Option<u64>,
     /// A refresh over the shown columns runs, or failed (why).
     refreshing: bool,
-    stale: Option<String>,
+    stale: Option<Trouble>,
+    /// The strip of the filters is open.
+    filters_open: bool,
     /// Each board's filter, by its key.
     filters: HashMap<String, BoardFilter>,
     /// Each board's saved filters, by its key.
@@ -185,6 +192,7 @@ impl Board {
     pub fn new() -> Self {
         Board {
             shown: false,
+            entry: Entry::Out(None),
             phase: Phase::Idle,
             boards: None,
             current: None,
@@ -203,6 +211,7 @@ impl Board {
             timer: None,
             refreshing: false,
             stale: None,
+            filters_open: false,
             filters: HashMap::new(),
             saved: HashMap::new(),
             facet_picker: None,
@@ -224,6 +233,7 @@ impl Board {
     }
 
     pub fn activate(&mut self, auth: &Auth) {
+        self.entry = auth.entry();
         self.only_mine = storage::get(ONLY_MINE).unwrap_or(false);
         self.favorites = storage::get(FAVORITES).unwrap_or_default();
         self.filters = storage::get(FILTERS).unwrap_or_default();
@@ -247,104 +257,6 @@ impl Board {
         self.news_stamp = self.cache.stamp(NEWS);
         self.news_seen = self.cache.load::<News>(NEWS).map_or(0, |news| news.data.at);
         true
-    }
-
-    /// The board the tab opens, from the cache: shown at once, then refreshed over its columns.
-    fn load_cached(&mut self) -> bool {
-        if self.me.is_none() {
-            self.me = self
-                .cache
-                .load::<Value>(CACHED_MYSELF)
-                .map(|saved| Me::from_myself(&saved.data));
-        }
-        if self.boards.is_none() {
-            self.boards = self
-                .cache
-                .load::<Vec<BoardInfo>>(CACHED_BOARDS)
-                .map(|saved| saved.data);
-        }
-        let Some(boards) = self.boards.as_deref() else {
-            return false;
-        };
-        let wanted = self
-            .current
-            .as_ref()
-            .map(BoardInfo::key)
-            .or_else(|| storage::get::<String>(LAST_BOARD));
-        let Some(key) =
-            opening_board(boards, wanted.as_deref(), &self.favorites).map(BoardInfo::key)
-        else {
-            return false;
-        };
-        let file = board_name(&key);
-        let stamp = self.cache.stamp(&file);
-        let Some(saved) = self.cache.load::<CachedBoard>(&file) else {
-            return false;
-        };
-        // Its `meta_at` says whether the board's columns and sprint are due a read: changes made
-        // while Flux was closed show at the first refresh.
-        self.apply(saved.data, saved.saved, stamp);
-        true
-    }
-
-    /// Picks up a snapshot written by another Flux window if it is strictly newer than ours.
-    fn sync_from_newer_cache(&mut self) -> bool {
-        let Some(key) = self.current.as_ref().map(BoardInfo::key) else {
-            return false;
-        };
-        let file = board_name(&key);
-        let stamp = self.cache.stamp(&file);
-        if stamp.is_none() || stamp == self.board_stamp {
-            return false;
-        }
-        self.board_stamp = stamp;
-        let Some(saved) = self.cache.load::<CachedBoard>(&file) else {
-            return false;
-        };
-        if saved.saved <= self.saved_at {
-            return false;
-        }
-        self.apply(saved.data, saved.saved, stamp);
-        if self.shown {
-            self.render();
-        }
-        true
-    }
-
-    fn apply(&mut self, cached: CachedBoard, saved: i64, stamp: Option<SystemTime>) {
-        ui::set_title(WINDOW, &trf("Board: {0}", &[&cached.board.name]));
-        self.columns_of = Some(cached.board.key());
-        self.current = Some(cached.board);
-        self.columns = cached.columns;
-        self.sprint = cached.sprint;
-        self.tasks = cached.tasks;
-        self.total = cached.total;
-        self.meta_loaded_at = cached.meta_at;
-        self.saved_at = saved;
-        self.board_stamp = stamp;
-        self.phase = Phase::Ready;
-    }
-
-    /// The board just read, into the cache (the newest boards kept).
-    fn save(&mut self) {
-        let Some(board) = &self.current else {
-            return;
-        };
-        let now = time::now();
-        let file = board_name(&board.key());
-        let cached = CachedBoard {
-            board: board.clone(),
-            columns: self.columns.clone(),
-            sprint: self.sprint.clone(),
-            tasks: self.tasks.clone(),
-            total: self.total,
-            meta_at: self.meta_loaded_at,
-        };
-        if self.cache.save(&file, &cached, now) {
-            self.board_stamp = self.cache.stamp(&file);
-            self.cache.prune("board-", MAX_FILES);
-        }
-        self.saved_at = now;
     }
 
     /// The tasks shown predate a change: a refresh is due. The cache's snapshot stays — a window
@@ -411,6 +323,7 @@ impl Board {
     /// A sign-in, a sign-out, another organization: the boards are someone else's now. (The
     /// start has taken the account already: nothing changes.)
     pub fn auth_changed(&mut self, auth: &Auth) {
+        self.entry = auth.entry();
         if !self.use_account(auth) {
             return;
         }
@@ -431,6 +344,14 @@ impl Board {
         self.phase = Phase::Idle;
         if self.shown {
             self.refresh(auth, Scope::All);
+        }
+    }
+
+    /// The sign-in is at another step: the tab shows it.
+    pub fn entry_changed(&mut self, auth: &Auth) {
+        self.entry = auth.entry();
+        if self.shown {
+            self.render();
         }
     }
 
@@ -596,12 +517,10 @@ impl Board {
         match (element, event) {
             (view::BOARD_PICKER, UiEvent::Clicked) => self.open_picker(),
             (view::STAR, UiEvent::Clicked) => self.toggle_favorite(),
-            (view::ONLY_MINE, UiEvent::Toggled(on)) => {
-                self.only_mine = on;
-                storage::set(ONLY_MINE, &on);
-                self.after_filter();
+            (view::FILTERS, UiEvent::Clicked) => {
+                self.filters_open = !self.filters_open;
+                self.render();
             }
-            // A scenario's `ui:` step can only click.
             (view::ONLY_MINE, UiEvent::Clicked) => {
                 self.only_mine = !self.only_mine;
                 storage::set(ONLY_MINE, &self.only_mine);
@@ -620,15 +539,18 @@ impl Board {
                 }
             }
             (view::SAVED, UiEvent::Clicked) => self.open_saved_picker(),
-            (view::CLEAR, UiEvent::Clicked) => self.set_filter(BoardFilter::default()),
+            (view::CLEAR, UiEvent::Clicked) => {
+                self.only_mine = false;
+                storage::set(ONLY_MINE, &false);
+                self.set_filter(BoardFilter::default());
+            }
             // The favorite action's button on a card: that card's task, selected or not.
             (cards, UiEvent::RowAction((key, action)))
                 if cards.starts_with(view::CARDS) && action == view::TAKE =>
             {
                 return vec![Intent::RunFavorite(key)];
             }
-            (view::REFRESH, UiEvent::Clicked) => self.refresh(auth, Scope::All),
-            (view::RETRY, UiEvent::Clicked) => self.refresh(auth, Scope::All),
+            (view::REFRESH | view::RETRY, UiEvent::Clicked) => self.refresh(auth, Scope::All),
             (view::BROWSER, UiEvent::Clicked) => {
                 let url = match &self.current {
                     Some(board) => format!("{}agile/board/{}", client::WEB, board.key()),
@@ -638,7 +560,6 @@ impl Board {
                     log::warn(&err);
                 }
             }
-            (view::SETTINGS, UiEvent::Clicked) => system::open_settings(),
             (view::CREATE_BOARD, UiEvent::Clicked) => {
                 if let Err(err) = system::open_url(client::WEB) {
                     log::warn(&err);
@@ -662,57 +583,6 @@ impl Board {
         Vec::new()
     }
 
-    /// The boards' menu under the board's badge: the favorites first (in the order added), then
-    /// all the others by name; the shown one ✓.
-    fn open_picker(&mut self) {
-        let Some(boards) = &self.boards else {
-            return;
-        };
-        let current = self.current.as_ref().map(BoardInfo::key);
-        let item = |board: &BoardInfo, group: &str| {
-            let item = picker::item(&board.key(), &board.name).group(group);
-            if current.as_deref() == Some(board.key().as_str()) {
-                item.badge("✓")
-            } else {
-                item
-            }
-        };
-        let favorites = tr("Favorites");
-        let all = tr("All Boards");
-        let mut items: Vec<picker::Item> = self
-            .favorites
-            .iter()
-            .filter_map(|key| boards.iter().find(|board| &board.key() == key))
-            .map(|board| item(board, &favorites).icon("star-filled"))
-            .collect();
-        let mut others: Vec<&BoardInfo> = boards
-            .iter()
-            .filter(|board| !self.favorites.contains(&board.key()))
-            .collect();
-        others.sort_by_key(|board| board.name.to_lowercase());
-        items.extend(others.into_iter().map(|board| item(board, &all)));
-        let picker = Picker::new(&tr("Find a board"))
-            .items(items)
-            .empty_text(&tr("No boards"))
-            .under(WINDOW, view::BOARD_PICKER);
-        self.picker = Some(picker.open());
-    }
-
-    /// ☆ in the toolbar: the shown board joins the favorite boards, or leaves them.
-    fn toggle_favorite(&mut self) {
-        let Some(key) = self.current.as_ref().map(BoardInfo::key) else {
-            return;
-        };
-        match self.favorites.iter().position(|favorite| *favorite == key) {
-            Some(index) => {
-                self.favorites.remove(index);
-            }
-            None => self.favorites.push(key),
-        }
-        storage::set(FAVORITES, &self.favorites);
-        self.render();
-    }
-
     fn choose_board(&mut self, key: &str, auth: &Auth) {
         let Some(board) = self
             .boards
@@ -726,8 +596,6 @@ impl Board {
         if self.current.as_ref().map(BoardInfo::key).as_deref() == Some(key) {
             return;
         }
-        // The tab says which board at once; its columns follow when they're read.
-        ui::set_title(WINDOW, &trf("Board: {0}", &[&board.name]));
         self.current = Some(board);
         self.columns.clear();
         self.columns_of = None;
@@ -739,146 +607,6 @@ impl Board {
         self.stale_since = 0;
         self.phase = Phase::Loading;
         self.refresh(auth, Scope::Board);
-    }
-
-    /// Reads what `scope` says and draws the result. Over shown columns any refresh keeps them
-    /// visible (a thin progress bar) and shows a stale banner if it fails.
-    fn refresh(&mut self, auth: &Auth, scope: Scope) {
-        if auth.headers().is_none() {
-            self.phase = Phase::SignedOut;
-            self.render();
-            return;
-        }
-        let over_columns = matches!(self.phase, Phase::Ready) && !self.columns.is_empty();
-        if over_columns {
-            self.refreshing = true;
-        } else {
-            self.phase = Phase::Loading;
-        }
-        self.render();
-        let result = self.load(auth, scope);
-        self.refreshing = false;
-        match result {
-            Ok(()) => {
-                self.save();
-                self.stale = None;
-                self.phase = if self.current.is_some() {
-                    Phase::Ready
-                } else {
-                    Phase::NoBoards
-                };
-            }
-            Err(ClientError::SignedOut) => self.phase = Phase::SignedOut,
-            Err(err) if over_columns => {
-                self.stale = Some(err.message());
-                self.retry_at = time::now() + RETRY;
-            }
-            Err(err) => self.phase = Phase::Failed(err.message()),
-        }
-        self.render();
-    }
-
-    fn load(&mut self, auth: &Auth, scope: Scope) -> Result<(), ClientError> {
-        let now = time::now();
-        let meta_due = self.meta_loaded_at == 0 || now - self.meta_loaded_at >= META_REFRESH_AGE;
-        let effective = if meta_due && scope < Scope::All {
-            Scope::All
-        } else {
-            scope
-        };
-        if self.me.is_none() {
-            match api::myself(auth) {
-                Ok(value) => {
-                    self.cache.save(CACHED_MYSELF, &value, now);
-                    self.me = Some(Me::from_myself(&value));
-                }
-                Err(err @ (ClientError::SignedOut | ClientError::Unauthorized)) => return Err(err),
-                // Only Mine waits for the next refresh; the board shows.
-                Err(err) => log::warn(&format!(
-                    "Couldn't learn who the user is: {}",
-                    err.message()
-                )),
-            }
-        }
-        if effective == Scope::All || self.boards.is_none() {
-            let boards = api::boards(auth)?;
-            self.cache.save(CACHED_BOARDS, &boards, now);
-            self.boards = Some(boards);
-        }
-        let boards = self.boards.as_deref().unwrap_or_default();
-        let wanted = self
-            .current
-            .as_ref()
-            .map(BoardInfo::key)
-            .or_else(|| storage::get::<String>(LAST_BOARD));
-        let Some(board) = opening_board(boards, wanted.as_deref(), &self.favorites).cloned() else {
-            self.current = None;
-            return Ok(());
-        };
-        let another_board = self.columns_of.as_deref() != Some(board.key().as_str());
-        if effective >= Scope::Board || another_board {
-            self.columns = api::columns(auth, &board.key())?;
-            self.columns_of = Some(board.key());
-            self.meta_loaded_at = now;
-        }
-        if effective >= Scope::Board || another_board || self.sprints_due {
-            // A kanban board has no sprints (the API answers so: an empty list).
-            let read = match api::sprints(auth, &board.key()) {
-                Ok(sprints) => Some(sprints),
-                Err(err @ (ClientError::SignedOut | ClientError::Unauthorized)) => return Err(err),
-                Err(err) => {
-                    log::warn(&format!(
-                        "Couldn't read the board's sprints: {}",
-                        err.message()
-                    ));
-                    None
-                }
-            };
-            (self.sprint, self.sprints_due) =
-                sprint_after(self.sprint.take(), read.as_deref(), another_board, &today());
-        }
-        let (tasks, total) = api::tasks(auth, &board, self.sprint.as_ref())?;
-        self.tasks = tasks;
-        self.total = total;
-        ui::set_title(WINDOW, &trf("Board: {0}", &[&board.name]));
-        self.current = Some(board);
-        Ok(())
-    }
-
-    /// Only Mine or a filter changed: the cards change, the selection may go.
-    fn after_filter(&mut self) {
-        self.render();
-    }
-
-    /// The shown board's filter.
-    fn filter(&self) -> BoardFilter {
-        self.current
-            .as_ref()
-            .and_then(|board| self.filters.get(&board.key()))
-            .cloned()
-            .unwrap_or_default()
-    }
-
-    /// Sets the shown board's filter, keeps it, shows the cards it lets through.
-    fn set_filter(&mut self, filter: BoardFilter) {
-        let Some(board) = self.current.as_ref().map(BoardInfo::key) else {
-            return;
-        };
-        if filter.is_empty() {
-            self.filters.remove(&board);
-        } else {
-            self.filters.insert(board, filter);
-        }
-        storage::set(FILTERS, &self.filters);
-        self.after_filter();
-    }
-
-    /// The shown board's saved filters.
-    fn saved_filters(&self) -> &[SavedFilter] {
-        self.current
-            .as_ref()
-            .and_then(|board| self.saved.get(&board.key()))
-            .map_or(&[], Vec::as_slice)
     }
 
     /// The tasks of the board before the filters: the sprint's.
@@ -918,198 +646,13 @@ impl Board {
         )
     }
 
-    /// A facet's menu under its badge: the values the board's tasks have, with how many tasks have
-    /// each (the chosen ones ✓), Show All while it filters.
-    fn open_facet_picker(&mut self, facet: Facet) {
-        let filter = self.filter();
-        let chosen = filter.chosen(facet);
-        let values = filter::options(&self.facet_tasks(facet), facet, chosen, self.me.as_ref());
-        let mut items = Vec::new();
-        if !chosen.is_empty() {
-            items.push(picker::item("clear", &tr("Show All")).icon("close"));
-        }
-        for value in &values {
-            let mut item = picker::item(&format!("value:{}", value.key), &value.name)
-                .detail(&value.count.to_string());
-            if value.mine {
-                item = item.spans([
-                    flux_plugin_api::view::span(&value.name),
-                    flux_plugin_api::view::SpanStyle::tone(
-                        flux_plugin_api::view::span(&format!("  {}", tr("you"))),
-                        flux_plugin_api::view::Tone::Dim,
-                    ),
-                ]);
-            }
-            if chosen.iter().any(|choice| choice.key == value.key) {
-                item = item.icon("check");
-            }
-            items.push(item);
-        }
-        if values.is_empty() {
-            items.push(picker::item("nothing", &tr("The board's tasks have none")));
-        }
-        let picker = if values.len() > 8 {
-            Picker::new(&trf("Find: {0}", &[&facet.title()]))
-        } else {
-            Picker::menu()
-        };
-        let id = picker.items(items).under(WINDOW, facet.id()).open();
-        self.facet_picker = Some((id, facet));
-    }
-
-    /// A value chosen in a facet's menu: it joins the filter or leaves it, and the menu opens again
-    /// for the next one; Show All clears the facet.
-    fn facet_chosen(&mut self, facet: Facet, choice: &str) {
-        let mut filter = self.filter();
-        if choice == "clear" {
-            filter.clear(facet);
-            self.set_filter(filter);
-            return;
-        }
-        let Some(key) = choice.strip_prefix("value:") else {
-            return;
-        };
-        let name = filter::options(
-            &self.board_tasks(),
-            facet,
-            filter.chosen(facet),
-            self.me.as_ref(),
-        )
-        .into_iter()
-        .find(|value| value.key == key)
-        .map_or_else(|| key.to_string(), |value| value.name);
-        filter.toggle(facet, key, &name);
-        self.set_filter(filter);
-        self.open_facet_picker(facet);
-    }
-
-    /// The saved filters' menu: the board's saved filters (the one shown ✓), Save Current
-    /// Filter…, Delete, Clear Filters.
-    fn open_saved_picker(&mut self) {
-        let filter = self.filter();
-        let saved = self.saved_filters();
-        let current = saved.iter().position(|saved| saved.filter.same_as(&filter));
-        let group = tr("Saved Filters");
-        let mut items: Vec<picker::Item> = saved
-            .iter()
-            .enumerate()
-            .map(|(index, saved)| {
-                let mut item = picker::item(&format!("saved:{index}"), &saved.name).group(&group);
-                // What it filters, unless its name says just that.
-                let words = saved.filter.describe();
-                if words != saved.name {
-                    item = item.detail(&words);
-                }
-                if current == Some(index) {
-                    item.icon("check")
-                } else {
-                    item
-                }
-            })
-            .collect();
-        let actions = tr("Filters");
-        if !filter.is_empty() && current.is_none() {
-            items.push(picker::item("save", &tr("Save Current Filter…")).group(&actions));
-        }
-        if let Some(index) = current {
-            items.push(
-                picker::item(
-                    &format!("delete:{index}"),
-                    &trf("Delete “{0}”", &[&saved[index].name]),
-                )
-                .icon("trash")
-                .group(&actions),
-            );
-        }
-        if !filter.is_empty() {
-            items.push(picker::item("clear", &tr("Clear Filters")).group(&actions));
-        }
-        if items.is_empty() {
-            items.push(picker::item(
-                "nothing",
-                &tr("Choose filters — then save them here under a name"),
-            ));
-        }
-        let id = Picker::menu()
-            .items(items)
-            .under(WINDOW, view::SAVED)
-            .open();
-        self.saved_picker = Some(id);
-    }
-
-    fn saved_chosen(&mut self, choice: &str) {
-        let Some(board) = self.current.as_ref().map(BoardInfo::key) else {
-            return;
-        };
-        if choice == "save" {
-            let filter = self.filter();
-            let id = flux_plugin_api::dialog::AskText::new(&tr("Save Filter"), &tr("Save"))
-                .message(&tr(
-                    "The filter is kept for this board, in the saved filters' menu.",
-                ))
-                .text(&filter::suggested_name(&filter))
-                .placeholder(&tr("A name"))
-                .send();
-            self.naming = Some(id);
-        } else if choice == "clear" {
-            self.set_filter(BoardFilter::default());
-        } else if let Some(index) = choice.strip_prefix("saved:").and_then(|i| i.parse().ok()) {
-            if let Some(saved) = self.saved_filters().get::<usize>(index).cloned() {
-                self.set_filter(saved.filter);
-            }
-        } else if let Some(index) = choice
-            .strip_prefix("delete:")
-            .and_then(|index| index.parse::<usize>().ok())
-            && let Some(list) = self.saved.get_mut(&board)
-            && index < list.len()
-        {
-            list.remove(index);
-            if list.is_empty() {
-                self.saved.remove(&board);
-            }
-            storage::set(SAVED_FILTERS, &self.saved);
-            self.render();
-        }
-    }
-
-    /// Saves the shown board's filter under `name` (one of the same name is replaced).
-    fn save_filter(&mut self, name: &str) {
-        let name = name.trim();
-        let filter = self.filter();
-        let Some(board) = self.current.as_ref().map(BoardInfo::key) else {
-            return;
-        };
-        if name.is_empty() || filter.is_empty() {
-            return;
-        }
-        let list = self.saved.entry(board).or_default();
-        let saved = SavedFilter {
-            name: name.to_string(),
-            filter,
-        };
-        match list.iter_mut().find(|known| known.name == name) {
-            Some(known) => *known = saved,
-            None => list.push(saved),
-        }
-        storage::set(SAVED_FILTERS, &self.saved);
-        self.render();
-    }
-
     fn render(&mut self) {
         let lanes: Vec<Lane> = match self.phase {
             Phase::Ready => model::arrange(&self.columns, &self.visible(), &tr("Other statuses")),
             _ => Vec::new(),
         };
-        // Each column's tasks before the filters and Only mine: "2 of 5".
-        let totals: Vec<(String, usize)> = match self.phase {
-            Phase::Ready => {
-                model::arrange(&self.columns, &self.board_tasks(), &tr("Other statuses"))
-                    .into_iter()
-                    .map(|lane| (lane.key, lane.tasks.len()))
-                    .collect()
-            }
-            _ => Vec::new(),
-        };
+        // The board's tasks before the filters and Only mine: "2 of 5".
+        let all = self.board_tasks().len();
         let filter = self.filter();
         let saved = self
             .saved_filters()
@@ -1120,8 +663,9 @@ impl Board {
         let sprint = self.sprint.as_ref().map(sprint_line);
         let active = active_task();
         let content = match &self.phase {
+            _ if self.entry != Entry::Ready => Content::SignedOut(&self.entry),
             Phase::Idle | Phase::Loading => Content::Loading,
-            Phase::SignedOut => Content::SignedOut,
+            Phase::SignedOut => Content::SignedOut(&self.entry),
             Phase::Failed(problem) => Content::Failed(problem),
             Phase::NoBoards => Content::NoBoards,
             Phase::Ready => Content::Lanes(&lanes),
@@ -1145,10 +689,11 @@ impl Board {
             sprint: sprint.as_deref(),
             truncated: (self.total > self.tasks.len()).then_some((self.tasks.len(), self.total)),
             refreshing: self.refreshing,
-            stale: self.stale.as_deref(),
+            stale: self.stale.as_ref(),
+            filters_open: self.filters_open,
             filter: &filter,
             saved: saved.as_deref(),
-            totals: &totals,
+            all,
             content,
         };
         flux_plugin_api::view::set_view(WINDOW, view::render(&screen));
@@ -1281,186 +826,4 @@ fn sprint_line(sprint: &Sprint) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::tracker::model::Named;
-
-    fn issue(key: &str, assignee: Option<&str>, sprint: Option<Value>) -> Issue {
-        Issue {
-            key: key.into(),
-            assignee: assignee.map(|id| Named {
-                id: Value::String(id.into()),
-                key: None,
-                display: id.into(),
-            }),
-            sprint,
-            ..Issue::default()
-        }
-    }
-
-    fn keys(tasks: &[Issue]) -> Vec<&str> {
-        tasks.iter().map(|task| task.key.as_str()).collect()
-    }
-
-    #[test]
-    fn only_mine_and_the_sprint() {
-        let me = Me::from_myself(&serde_json::json!({"uid": 7, "login": "egor"}));
-        let sprint = Sprint {
-            id: Value::from(8),
-            ..Sprint::default()
-        };
-        let in_8 = Some(serde_json::json!([{"id": "8"}]));
-        let in_7 = Some(serde_json::json!([{"id": "7"}]));
-        let tasks = vec![
-            issue("A-1", Some("7"), in_8.clone()),
-            issue("A-2", Some("9"), in_8),
-            issue("A-3", Some("7"), in_7),
-            issue("A-4", None, None),
-        ];
-        assert_eq!(
-            keys(&visible_tasks(
-                &tasks,
-                None,
-                false,
-                Some(&me),
-                &BoardFilter::default()
-            )),
-            ["A-1", "A-2", "A-3", "A-4"]
-        );
-        assert_eq!(
-            keys(&visible_tasks(
-                &tasks,
-                Some(&sprint),
-                false,
-                Some(&me),
-                &BoardFilter::default()
-            )),
-            ["A-1", "A-2"]
-        );
-        assert_eq!(
-            keys(&visible_tasks(
-                &tasks,
-                Some(&sprint),
-                true,
-                Some(&me),
-                &BoardFilter::default()
-            )),
-            ["A-1"]
-        );
-        // The user unknown: Only Mine can't filter.
-        assert_eq!(
-            visible_tasks(&tasks, None, true, None, &BoardFilter::default()).len(),
-            4
-        );
-    }
-
-    #[test]
-    fn the_board_the_tab_opens() {
-        let board = |id: i64, updated: Option<&str>| BoardInfo {
-            id: Value::from(id),
-            name: format!("Board {id}"),
-            updated_at: updated.map(str::to_string),
-            ..BoardInfo::default()
-        };
-        let boards = vec![
-            board(1, Some("2022-04-06T10:24:26.329+0000")),
-            board(85, Some("2026-10-06T08:00:00.000+0000")),
-            board(65, Some("2026-08-13T08:00:00.000+0000")),
-        ];
-        let opened = |wanted: Option<&str>, favorites: &[&str]| {
-            let favorites: Vec<String> = favorites.iter().map(|key| key.to_string()).collect();
-            opening_board(&boards, wanted, &favorites).map(BoardInfo::key)
-        };
-        // Nothing chosen, no favorites: the most recently changed, not the first.
-        assert_eq!(opened(None, &[]).as_deref(), Some("85"));
-        assert_eq!(opened(None, &["65"]).as_deref(), Some("65"));
-        assert_eq!(opened(Some("1"), &["65"]).as_deref(), Some("1"));
-        // A board gone from the list: the favorites decide.
-        assert_eq!(opened(Some("404"), &["404", "65"]).as_deref(), Some("65"));
-    }
-
-    #[test]
-    fn a_server_filtered_sprint_without_the_field_keeps_the_tasks() {
-        let sprint = Sprint {
-            id: Value::from(8),
-            ..Sprint::default()
-        };
-        let tasks = vec![issue("A-1", None, None), issue("A-2", None, None)];
-        assert_eq!(
-            visible_tasks(&tasks, Some(&sprint), false, None, &BoardFilter::default()).len(),
-            2
-        );
-    }
-
-    #[test]
-    fn news_refreshes_the_polling_window_first_and_the_others_share_its_read() {
-        let mut board = Board::new();
-        board.shown = true;
-        board.phase = Phase::Ready;
-        board.saved_at = 1_000;
-        // Fresh tasks, no news: nothing until REFRESH_EVERY.
-        assert!(!board.dirty() && !board.refresh_due(1_030));
-        assert!(board.refresh_due(1_000 + REFRESH_EVERY.as_secs() as i64));
-        // The poller's news at 1 040: the polling window reads at once, another waits.
-        board.stale_after(1_040);
-        assert!(board.dirty());
-        assert!(!board.refresh_due(1_045));
-        assert!(board.refresh_due(1_040 + NEWS_GRACE));
-        board.leading = true;
-        assert!(board.refresh_due(1_041));
-        // Another window's read after the news (picked up from the cache) is enough.
-        board.saved_at = 1_042;
-        assert!(!board.dirty() && !board.refresh_due(1_050));
-        // An older news doesn't make it stale again; a failed refresh waits.
-        board.stale_after(1_000);
-        assert!(!board.dirty());
-        board.stale_after(1_100);
-        board.retry_at = 1_100 + RETRY;
-        assert!(!board.refresh_due(1_120));
-        assert!(board.refresh_due(1_100 + RETRY));
-        // A hidden board waits to be shown.
-        board.shown = false;
-        assert!(!board.refresh_due(2_000));
-    }
-
-    #[test]
-    fn only_changes_that_may_show_on_the_board_refresh_it() {
-        let tasks = vec![issue("WEB-1", None, None), issue("WEB-7", None, None)];
-        let changed = |keys: &[&str]| keys.iter().map(|key| key.to_string()).collect::<Vec<_>>();
-        assert!(touches(&tasks, 2, &changed(&["WEB-7"])));
-        // A task of the board's queue not on it yet: planned into its sprint, say.
-        assert!(touches(&tasks, 2, &changed(&["web-42"])));
-        assert!(!touches(&tasks, 2, &changed(&["TRACK-142"])));
-        assert!(touches(&tasks, 2, &changed(&["TRACK-142", "WEB-1"])));
-        // A board read in part, an empty one: anything may be on it.
-        assert!(touches(&tasks, 700, &changed(&["TRACK-142"])));
-        assert!(touches(&[], 0, &changed(&["TRACK-142"])));
-    }
-
-    #[test]
-    fn a_failed_sprints_read_keeps_the_sprint_shown() {
-        let sprint = |id: i64, status: &str| Sprint {
-            id: Value::from(id),
-            name: format!("Sprint {id}"),
-            status: status.into(),
-            start_date: Some("2026-11-25".into()),
-            end_date: Some("2026-12-08".into()),
-            ..Sprint::default()
-        };
-        let today = "2026-12-02";
-        let shown = Some(sprint(8, "in_progress"));
-        assert_eq!(
-            sprint_after(shown.clone(), None, false, today),
-            (shown.clone(), true)
-        );
-        // Another board's sprint doesn't filter this one.
-        assert_eq!(sprint_after(shown.clone(), None, true, today), (None, true));
-        let read = [sprint(9, "in_progress")];
-        assert_eq!(
-            sprint_after(shown.clone(), Some(&read), false, today),
-            (Some(sprint(9, "in_progress")), false)
-        );
-        // A kanban board: no sprints, read well.
-        assert_eq!(sprint_after(shown, Some(&[]), false, today), (None, false));
-    }
-}
+mod tests;

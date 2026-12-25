@@ -72,8 +72,8 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
 name = "flux-plugin-api"
-version = "0.8.0-beta.1"
-source = "git+https://github.com/egor4geev/flux?rev=25c0981c769e8de919a71ce5ad8fd67306fc8e2b#25c0981c769e8de919a71ce5ad8fd67306fc8e2b"
+version = "0.10.0-beta.5"
+source = "git+https://github.com/egor4geev/flux?rev=a6cc0534578217797f5aaeb8ccbb174c81e6dcc7#a6cc0534578217797f5aaeb8ccbb174c81e6dcc7"
 dependencies = [
  "serde",
  "serde_json",
@@ -82,7 +82,7 @@ dependencies = [
 
 [[package]]
 name = "flux-yandex"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "base64",
  "flux-plugin-api",

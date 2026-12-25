@@ -4,13 +4,14 @@
 //! - [`auth`] — the sign-in: Yandex ID's OAuth with PKCE through the browser and the plugin's
 //!   server on 127.0.0.1 (fixed ports — Yandex checks the redirect's port), tokens in Flux's
 //!   secrets; a pasted OAuth or IAM token instead; the account's line on the settings page.
-//! - [`tracker`] — the Tracker window on the right (lists of tasks; a task's card with its fields,
-//!   links, comments and history, and a button per Claude action of the settings), taking a task to
+//! - [`tracker`] — the Tracker window on the left (lists of tasks; a task's card with its fields,
+//!   links, comments and history, and a button per agent action of the settings), a task in a tab, taking a task to
 //!   work (the status, the branch, the task's tabs, the timer — as the settings say — then Claude
 //!   gets the action's prompt filled from the card), the active task in the status bar, Close Active
 //!   Task (the work log), Open Task (⌥⇧N), links to tasks, news by polling.
 //! - [`board`] — the board of tasks in an editor tab: Tracker's boards, their columns, the cards; a
 //!   chosen card opens in the Tracker window, the favorite action's button takes it to work.
+//! - [`entry`] — the sign-in in the windows: what they show until there is something to show.
 //! - [`cache`] — what the windows show, in files: a start shows it at once, before any request;
 //!   the project windows share it.
 //! - [`lead`] — one window polls Tracker for all of them (Flux runs the plugin once per window).
@@ -22,17 +23,21 @@ mod auth;
 mod board;
 mod cache;
 mod client;
+mod entry;
+mod i18n;
 mod lead;
+mod people;
 mod pkce;
 mod settings;
 mod text;
 mod time;
 mod tools;
 mod tracker;
+mod trouble;
 
-use flux_plugin_api::{CommandContext, Event, Plugin, register_plugin, storage, timers};
+use flux_plugin_api::{CommandContext, Event, Plugin, UiEvent, register_plugin, storage, timers};
 
-use auth::Auth;
+use auth::{Auth, Entry};
 use board::Board;
 use tools::{ToolContext, Tools};
 use tracker::Tracker;
@@ -47,6 +52,9 @@ pub enum Intent {
     OpenCard(String),
     /// The favorite action of the settings on the task.
     RunFavorite(String),
+    /// The menu of the Tracker window: the account's commands.
+    CheckConnection,
+    SignOut,
 }
 
 struct Yandex {
@@ -54,6 +62,8 @@ struct Yandex {
     tracker: Tracker,
     board: Board,
     tools: Tools,
+    /// The sign-in as the windows last showed it.
+    entry: Entry,
     /// The tick of the poller's lease ([`lead`]) and the cache's files.
     tick: Option<u64>,
 }
@@ -65,6 +75,7 @@ impl Plugin for Yandex {
             tracker: Tracker::new(),
             board: Board::new(),
             tools: Tools::default(),
+            entry: Entry::Out(None),
             tick: None,
         }
     }
@@ -140,6 +151,9 @@ impl Plugin for Yandex {
             Event::ToolCancelled(call) => {
                 self.tools.handle_cancelled(call);
             }
+            // The sign-in's buttons are in every window.
+            Event::Ui(input)
+                if matches!(input.event, UiEvent::Clicked) && self.auth.press(&input.element) => {}
             event if self.auth.claims(&event) => self.auth.on_event(event),
             event if self.board.claims(&event) => {
                 let intents = self.board.on_event(event, &self.auth);
@@ -155,9 +169,17 @@ impl Yandex {
     /// After every call: a sign-in or a sign-out, a new organization reaches the parts that use
     /// them; the board learns the favorite action's name and the tasks the Tracker changed.
     fn after(&mut self) {
+        let intents = self.tracker.take_intents();
+        self.carry_out(intents);
         if self.auth.take_changed() {
             self.tracker.auth_changed(&self.auth);
             self.board.auth_changed(&self.auth);
+        }
+        let entry = self.auth.entry();
+        if self.entry != entry {
+            self.entry = entry;
+            self.tracker.render(&self.auth);
+            self.board.entry_changed(&self.auth);
         }
         let changed = self.tracker.take_changed_tasks();
         let (favorite_name, favorite_icon) = self.tracker.favorite_action_button();
@@ -170,6 +192,8 @@ impl Yandex {
             match intent {
                 Intent::OpenCard(key) => self.tracker.open_card(&key, &self.auth),
                 Intent::RunFavorite(key) => self.tracker.run_favorite(&key, &self.auth),
+                Intent::CheckConnection => self.auth.check_and_tell(),
+                Intent::SignOut => self.auth.ask_sign_out(),
             }
         }
     }

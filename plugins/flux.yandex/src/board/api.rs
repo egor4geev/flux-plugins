@@ -28,6 +28,7 @@ pub const BOARD_FIELDS: &[&str] = &[
     "storyPoints",
     "pendingReplyFrom",
     "deadline",
+    "commentWithoutExternalMessageCount",
     "updatedAt",
 ];
 /// At most this many pages: a board of more tasks shows the first ones and says so.
@@ -383,10 +384,9 @@ mod tests {
             facts::card_tags(&served, is_me, today, "en"),
             facts::card_tags(&full, is_me, today, "en")
         );
-        assert_eq!(
-            facts::card_foot(&served, is_me),
-            facts::card_foot(&full, is_me)
-        );
+        assert_eq!(served.comment_count, full.comment_count);
+        assert_eq!(served.assignee, full.assignee);
+        assert_eq!(facts::priority_arrow(&served), facts::priority_arrow(&full));
         for facet in [
             Facet::Assignee,
             Facet::Type,

@@ -11,20 +11,21 @@ use flux_plugin_api::dialog::{Form, Values};
 use flux_plugin_api::picker::{self, Picker};
 use flux_plugin_api::view::{SpanStyle, Tone, span};
 use flux_plugin_api::{log, notify};
-#[cfg(not(test))]
-use flux_plugin_api::{tr, trf};
-use serde_json::{Value, json};
+use serde_json::Value;
 
-#[cfg(test)]
-use super::facts::{tr, trf};
+use super::changes::*;
 use super::fields::{self, EditKind};
 use super::model::{Component, Issue, Myself, Named, Priority, Sprint, User, id_text};
-use super::{Asked, PickerPurpose, Tracker, WINDOW, api, facts};
+use super::{Asked, PickerPurpose, Tracker, api, facts};
 use crate::auth::Auth;
+use crate::i18n::{tr, trf};
 use crate::time;
 
-/// A day: (year, month, day).
-pub type Day = (i64, u32, u32);
+/// The card being changed: its window, where a picker opens, and its task.
+struct Place<'a> {
+    window: &'a str,
+    key: &'a str,
+}
 
 /// The properties of the card the user can change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,164 +69,6 @@ impl EditField {
             EditField::Components => "components",
         }
     }
-}
-
-// --- The changes, as Tracker takes them ---
-
-/// The assignee by a login (or a uid); none — nobody.
-pub fn assignee_change(handle: Option<&str>) -> Value {
-    json!({ "assignee": handle })
-}
-
-/// A priority by its key ("critical").
-pub fn priority_change(key: &str) -> Value {
-    json!({ "priority": key })
-}
-
-/// A type by its key ("bug").
-pub fn type_change(key: &str) -> Value {
-    json!({ "type": key })
-}
-
-/// The deadline, "2026-10-20"; none — no deadline.
-pub fn deadline_change(day: Option<Day>) -> Value {
-    json!({ "deadline": day.map(date_text) })
-}
-
-/// Story points; none — none.
-pub fn story_points_change(points: Option<f64>) -> Value {
-    json!({ "storyPoints": points })
-}
-
-/// The tags, all of them (an empty list removes them).
-pub fn tags_change(tags: &[String]) -> Value {
-    json!({ "tags": tags })
-}
-
-/// A component added or taken away, by its id.
-pub fn component_change(id: &str, add: bool) -> Value {
-    let operation = if add { "add" } else { "remove" };
-    json!({ "components": { operation: [id] } })
-}
-
-/// The sprint by its id; none — out of the sprints.
-pub fn sprint_change(id: Option<&str>) -> Value {
-    match id {
-        Some(id) => json!({ "sprint": [{ "id": id }] }),
-        None => json!({ "sprint": [] }),
-    }
-}
-
-/// The title and the description, those that changed; none when nothing did.
-pub fn task_change(issue: &Issue, summary: &str, description: &str) -> Option<Value> {
-    let mut change = serde_json::Map::new();
-    let summary = summary.trim();
-    if !summary.is_empty() && summary != issue.summary.trim() {
-        change.insert("summary".into(), Value::String(summary.to_string()));
-    }
-    let before = issue.description.as_deref().unwrap_or_default();
-    if description.trim_end() != before.trim_end() {
-        change.insert(
-            "description".into(),
-            Value::String(description.trim_end().to_string()),
-        );
-    }
-    (!change.is_empty()).then_some(Value::Object(change))
-}
-
-// --- Days and numbers as people write them ---
-
-/// "2026-10-20".
-pub fn date_text((year, month, day): Day) -> String {
-    format!("{year:04}-{month:02}-{day:02}")
-}
-
-/// The day of the week: 0 — Monday … 6 — Sunday.
-pub fn weekday((year, month, day): Day) -> i64 {
-    (time::days_from_civil(year, month, day) + 3).rem_euclid(7)
-}
-
-/// The day `days` after `day`.
-pub fn add_days((year, month, day): Day, days: i64) -> Day {
-    time::civil_from_days(time::days_from_civil(year, month, day) + days)
-}
-
-/// The quick choices of a deadline, from today, in order: today, tomorrow, the end of the week
-/// (this Friday, when it is after tomorrow), next week (next Monday), in two weeks — a day that is
-/// already among them isn't repeated.
-pub fn deadline_choices(today: Day) -> Vec<(&'static str, Day)> {
-    let weekday = weekday(today);
-    let mut choices = vec![("today", today), ("tomorrow", add_days(today, 1))];
-    if weekday < 3 {
-        choices.push(("friday", add_days(today, 4 - weekday)));
-    }
-    choices.push(("monday", add_days(today, 7 - weekday)));
-    choices.push(("two-weeks", add_days(today, 14)));
-    let mut seen: Vec<Day> = Vec::new();
-    choices.retain(|(_, day)| {
-        let new = !seen.contains(day);
-        seen.push(*day);
-        new
-    });
-    choices
-}
-
-/// A day as people write it: "2026-10-20", "20.10.2026", "20.10", "20/10". Without the year — this
-/// one, or the next when the date has passed; none when it isn't a real day.
-pub fn parse_day(text: &str, today: Day) -> Option<Day> {
-    let text = text.trim();
-    if let Some(day) = time::parse_date(text).filter(|_| text.len() == 10) {
-        return valid(day);
-    }
-    let parts: Vec<&str> = text.split(['.', '/']).map(str::trim).collect();
-    let number = |part: &str| part.parse::<i64>().ok();
-    let (day, month, year) = match parts.as_slice() {
-        [day, month] => (number(day)?, number(month)?, None),
-        [day, month, year] => {
-            let year = number(year)?;
-            (
-                number(day)?,
-                number(month)?,
-                Some(if year < 100 { 2000 + year } else { year }),
-            )
-        }
-        _ => return None,
-    };
-    let (month, day) = (u32::try_from(month).ok()?, u32::try_from(day).ok()?);
-    match year {
-        Some(year) => valid((year, month, day)),
-        None => {
-            let this_year = valid((today.0, month, day))?;
-            if this_year < today {
-                valid((today.0 + 1, month, day))
-            } else {
-                Some(this_year)
-            }
-        }
-    }
-}
-
-/// The day, if the calendar has it (no 31 June).
-fn valid((year, month, day): Day) -> Option<Day> {
-    let real = time::civil_from_days(time::days_from_civil(year, month, day));
-    (real == (year, month, day) && (1..=12).contains(&month) && day >= 1).then_some(real)
-}
-
-/// Story points as written: "3", "0.5", "1,5"; none when it isn't a sensible number.
-pub fn parse_points(text: &str) -> Option<f64> {
-    let points: f64 = text.trim().replace(',', ".").parse().ok()?;
-    (points.is_finite() && (0.0..=1000.0).contains(&points)).then_some(points)
-}
-
-/// Tags as written: by commas, semicolons or lines, trimmed, without repeats, in order.
-pub fn parse_tags(text: &str) -> Vec<String> {
-    let mut tags: Vec<String> = Vec::new();
-    for tag in text.split([',', ';', '\n']).map(str::trim) {
-        if !tag.is_empty() && !tags.iter().any(|known| known == tag) {
-            tags.push(tag.to_string());
-        }
-    }
-    tags
 }
 
 /// A person's field: an id as Tracker gives it (`{"id": …}`), or a login.
@@ -288,39 +131,38 @@ fn sprint_state(status: &str) -> String {
 
 impl Tracker {
     /// A click on an editable property of the card.
-    pub(super) fn edit_field(&mut self, id: &str, auth: &Auth) {
-        let Some(key) = self.card_key() else {
+    pub(super) fn edit_field(&mut self, window: &str, key: &str, id: &str, auth: &Auth) {
+        let Some(issue) = self.issue_of(key) else {
             return;
         };
-        let Some(issue) = self.card.as_ref().and_then(|card| card.issue.clone()) else {
-            return;
-        };
+        // Where its picker opens.
+        let at = &Place { window, key };
         let Some(field) = EditField::of(id) else {
-            return self.edit_other_field(&key, &issue, id, auth);
+            return self.edit_other_field(at, &issue, id, auth);
         };
         match field {
-            EditField::Assignee => self.assignee_picker(&key, &issue, auth),
-            EditField::Priority => self.priority_picker(&key, &issue, auth),
-            EditField::Type => self.type_picker(&key, &issue, auth),
-            EditField::Deadline => self.deadline_picker(&key, &issue),
-            EditField::StoryPoints => self.points_picker(&key, &issue),
-            EditField::Sprint => self.sprint_picker(&key, &issue, auth),
+            EditField::Assignee => self.assignee_picker(at, &issue, auth),
+            EditField::Priority => self.priority_picker(at, &issue, auth),
+            EditField::Type => self.type_picker(at, &issue, auth),
+            EditField::Deadline => self.deadline_picker(at, &issue),
+            EditField::StoryPoints => self.points_picker(at, &issue),
+            EditField::Sprint => self.sprint_picker(at, &issue, auth),
             EditField::Tags => {
                 let id = tags_form(&issue.tags.join(", "), None).send();
-                self.asked.insert(id, Asked::Tags(key));
+                self.asked.insert(id, Asked::Tags(key.to_string()));
             }
-            EditField::Components => self.components_picker(&key, &issue, auth),
+            EditField::Components => self.components_picker(at, &issue, auth),
         }
     }
 
-    fn open_field_picker(&mut self, key: &str, field: EditField, picker: Picker) {
+    fn open_field_picker(&mut self, at: &Place, field: EditField, picker: Picker) {
         let id = picker
-            .under(WINDOW, &format!("fields/{}", field.id()))
+            .under(at.window, &format!("fields/{}", field.id()))
             .open();
         self.pickers.insert(
             id,
             PickerPurpose::Field {
-                task: key.to_string(),
+                task: at.key.to_string(),
                 field,
             },
         );
@@ -339,7 +181,7 @@ impl Tracker {
         }
     }
 
-    fn assignee_picker(&mut self, key: &str, issue: &Issue, auth: &Auth) {
+    fn assignee_picker(&mut self, at: &Place, issue: &Issue, auth: &Auth) {
         self.learn_users(auth);
         let current = issue
             .assignee
@@ -352,10 +194,10 @@ impl Tracker {
             current.as_deref(),
             &tr("No assignee"),
         );
-        self.open_field_picker(key, EditField::Assignee, picker);
+        self.open_field_picker(at, EditField::Assignee, picker);
     }
 
-    fn priority_picker(&mut self, key: &str, issue: &Issue, auth: &Auth) {
+    fn priority_picker(&mut self, at: &Place, issue: &Issue, auth: &Auth) {
         if self.priorities.is_empty() {
             match api::priorities(auth) {
                 Ok(mut priorities) => {
@@ -386,10 +228,10 @@ impl Tracker {
             }
         });
         let picker = Picker::menu().items(items);
-        self.open_field_picker(key, EditField::Priority, picker);
+        self.open_field_picker(at, EditField::Priority, picker);
     }
 
-    fn type_picker(&mut self, key: &str, issue: &Issue, auth: &Auth) {
+    fn type_picker(&mut self, at: &Place, issue: &Issue, auth: &Auth) {
         let Some(queue) = issue.queue.as_ref().and_then(|queue| queue.key.clone()) else {
             return;
         };
@@ -420,19 +262,19 @@ impl Tracker {
             }
         });
         let picker = Picker::menu().items(items);
-        self.open_field_picker(key, EditField::Type, picker);
+        self.open_field_picker(at, EditField::Type, picker);
     }
 
-    fn deadline_picker(&mut self, key: &str, issue: &Issue) {
+    fn deadline_picker(&mut self, at: &Place, issue: &Issue) {
         let current = issue.deadline.as_deref().and_then(time::parse_date);
         let mut picker = date_menu(current);
         if current.is_some() {
             picker = picker.item(picker::item("clear", &tr("No Deadline")));
         }
-        self.open_field_picker(key, EditField::Deadline, picker);
+        self.open_field_picker(at, EditField::Deadline, picker);
     }
 
-    fn points_picker(&mut self, key: &str, issue: &Issue) {
+    fn points_picker(&mut self, at: &Place, issue: &Issue) {
         let mut picker = Picker::menu();
         for points in [1.0, 2.0, 3.0, 5.0, 8.0, 13.0] {
             let text = facts::points(points);
@@ -447,10 +289,10 @@ impl Tracker {
         if issue.story_points.is_some() {
             picker = picker.item(picker::item("clear", &tr("No Story Points")));
         }
-        self.open_field_picker(key, EditField::StoryPoints, picker);
+        self.open_field_picker(at, EditField::StoryPoints, picker);
     }
 
-    fn sprint_picker(&mut self, key: &str, issue: &Issue, auth: &Auth) {
+    fn sprint_picker(&mut self, at: &Place, issue: &Issue, auth: &Auth) {
         let mut sprints: Vec<Sprint> = Vec::new();
         for board in &issue.boards {
             match api::sprints(auth, &id_text(&board.id)) {
@@ -488,10 +330,10 @@ impl Tracker {
         if !current.is_empty() {
             picker = picker.item(picker::item("none", &tr("Out of the Sprint")));
         }
-        self.open_field_picker(key, EditField::Sprint, picker);
+        self.open_field_picker(at, EditField::Sprint, picker);
     }
 
-    fn components_picker(&mut self, key: &str, issue: &Issue, auth: &Auth) {
+    fn components_picker(&mut self, at: &Place, issue: &Issue, auth: &Auth) {
         let Some(queue) = issue.queue.as_ref().and_then(|queue| queue.key.clone()) else {
             return;
         };
@@ -529,11 +371,11 @@ impl Tracker {
         } else {
             Picker::menu().items(items)
         };
-        self.open_field_picker(key, EditField::Components, picker);
+        self.open_field_picker(at, EditField::Components, picker);
     }
 
     /// A click on one of the other fields of the card: a picker under it or a form, by its type.
-    fn edit_other_field(&mut self, key: &str, issue: &Issue, field: &str, auth: &Auth) {
+    fn edit_other_field(&mut self, at: &Place, issue: &Issue, field: &str, auth: &Auth) {
         let metas = self.metas_of(issue);
         let Some(meta) = fields::find_meta(&metas, field) else {
             return;
@@ -584,7 +426,7 @@ impl Tracker {
                 self.asked.insert(
                     id,
                     Asked::OtherField {
-                        task: key.to_string(),
+                        task: at.key.to_string(),
                         field: field.to_string(),
                         kind,
                     },
@@ -592,11 +434,11 @@ impl Tracker {
                 return;
             }
         };
-        let id = picker.under(WINDOW, &format!("fields/{field}")).open();
+        let id = picker.under(at.window, &format!("fields/{field}")).open();
         self.pickers.insert(
             id,
             PickerPurpose::OtherField {
-                task: key.to_string(),
+                task: at.key.to_string(),
                 field: field.to_string(),
             },
         );
@@ -618,11 +460,7 @@ impl Tracker {
             },
             "none" | "clear" => Value::Null,
             "pick" => {
-                let issue = self
-                    .card
-                    .as_ref()
-                    .filter(|card| card.key == task)
-                    .and_then(|card| card.issue.clone());
+                let issue = self.issue_of(task);
                 let current = issue
                     .as_ref()
                     .and_then(|issue| issue.other.get(field)?.as_str().map(str::to_string))
@@ -684,11 +522,9 @@ impl Tracker {
             Ok(value) => self.apply_change(&task, &other_change(&field, value), auth),
             Err(error) => {
                 let name = self
-                    .card
-                    .as_ref()
-                    .and_then(|card| card.issue.as_ref())
+                    .issue_of(&task)
                     .and_then(|issue| {
-                        let metas = self.metas_of(issue);
+                        let metas = self.metas_of(&issue);
                         fields::find_meta(&metas, &field).map(|meta| meta.display())
                     })
                     .unwrap_or_else(|| field.clone());
@@ -701,11 +537,7 @@ impl Tracker {
 
     /// What was chosen in a property's picker.
     pub(super) fn field_picked(&mut self, task: &str, field: EditField, choice: &str, auth: &Auth) {
-        let issue = self
-            .card
-            .as_ref()
-            .filter(|card| card.key == task)
-            .and_then(|card| card.issue.clone());
+        let issue = self.issue_of(task);
         let change = match (field, choice) {
             (EditField::Assignee, "me") => match &self.me {
                 Some(me) if !me.login.is_empty() => assignee_change(Some(&me.login)),
@@ -815,12 +647,7 @@ impl Tracker {
                 self.apply_change(&key, &tags_change(&tags), auth);
             }
             Asked::EditTask(key) => {
-                let Some(issue) = self
-                    .card
-                    .as_ref()
-                    .filter(|card| card.key == key)
-                    .and_then(|card| card.issue.clone())
-                else {
+                let Some(issue) = self.issue_of(&key) else {
                     return;
                 };
                 let summary = values.text("summary");
@@ -844,15 +671,12 @@ impl Tracker {
     }
 
     /// Edit Task: the title and the description in a form.
-    pub(super) fn edit_task(&mut self) {
-        let Some(card) = self.card.as_ref() else {
+    pub(super) fn edit_task(&mut self, key: &str) {
+        let Some(issue) = self.issue_of(key) else {
             return;
         };
-        let Some(issue) = card.issue.as_ref() else {
-            return;
-        };
-        let id = task_form(issue, None, None).send();
-        self.asked.insert(id, Asked::EditTask(card.key.clone()));
+        let id = task_form(&issue, None, None).send();
+        self.asked.insert(id, Asked::EditTask(key.to_string()));
     }
 
     /// Sends a change of the task and shows it as Tracker returns it; the board and the list hear
@@ -861,13 +685,13 @@ impl Tracker {
         match api::update(auth, key, change) {
             Ok(issue) => {
                 let mut history_shown = false;
-                if let Some(card) = self.card.as_mut().filter(|card| card.key == key) {
+                if let Some(card) = self.cards.get_mut(key) {
                     card.issue = Some(issue);
                     card.history_loaded = false;
-                    history_shown = card.tab == super::window::Tab::History;
+                    history_shown = card.tab == super::card::Tab::History;
                 }
                 if history_shown {
-                    self.load_history(auth, false);
+                    self.load_history(key, auth, false);
                 }
                 self.mark_changed(key);
             }
@@ -904,46 +728,6 @@ fn date_menu(current: Option<Day>) -> Picker {
         });
     }
     picker.item(picker::item("pick", &tr("Pick a Date…")))
-}
-
-/// A change of one of the other fields: `{"<its key in the task>": value}` (a local field's key is
-/// `<queue's id>--<key>`, as the task has it); null empties it.
-pub fn other_change(field: &str, value: Value) -> Value {
-    let mut change = serde_json::Map::new();
-    change.insert(field.to_string(), value);
-    Value::Object(change)
-}
-
-/// A value typed for one of the other fields, as Tracker takes it; empty — null. A number or a day
-/// that isn't one says how to write it.
-pub fn parse_value(kind: &EditKind, text: &str, today: Day) -> Result<Value, String> {
-    if text.trim().is_empty() {
-        return Ok(Value::Null);
-    }
-    match kind {
-        EditKind::Number { whole } => {
-            let wrong = || {
-                if *whole {
-                    tr("Write a whole number: 3")
-                } else {
-                    tr("Write a number: 3, 0.5")
-                }
-            };
-            let number: f64 = text.trim().replace(',', ".").parse().map_err(|_| wrong())?;
-            if !number.is_finite() || (*whole && number.fract() != 0.0) {
-                return Err(wrong());
-            }
-            Ok(if number.fract() == 0.0 && number.abs() < 1e15 {
-                json!(number as i64)
-            } else {
-                json!(number)
-            })
-        }
-        EditKind::Date => parse_day(text, today)
-            .map(|day| Value::String(date_text(day)))
-            .ok_or_else(|| tr("Write the date as 2026-10-20 or 20.10")),
-        _ => Ok(Value::String(text.to_string())),
-    }
 }
 
 /// The form of a value of one's own for one of the other fields, by its type.
@@ -1022,160 +806,9 @@ fn task_form(issue: &Issue, summary: Option<&str>, description: Option<&str>) ->
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
-
-    /// Thursday, 15 October 2026.
-    const TODAY: Day = (2026, 10, 15);
-
-    #[test]
-    fn changes_in_trackers_formats() {
-        assert_eq!(assignee_change(Some("egor")), json!({"assignee": "egor"}));
-        assert_eq!(assignee_change(None), json!({"assignee": null}));
-        assert_eq!(priority_change("critical"), json!({"priority": "critical"}));
-        assert_eq!(type_change("bug"), json!({"type": "bug"}));
-        assert_eq!(
-            deadline_change(Some((2026, 10, 20))),
-            json!({"deadline": "2026-10-20"})
-        );
-        assert_eq!(deadline_change(None), json!({"deadline": null}));
-        assert_eq!(story_points_change(Some(3.0)), json!({"storyPoints": 3.0}));
-        assert_eq!(story_points_change(None), json!({"storyPoints": null}));
-        assert_eq!(
-            tags_change(&["a".into(), "b".into()]),
-            json!({"tags": ["a", "b"]})
-        );
-        assert_eq!(
-            component_change("11", true),
-            json!({"components": {"add": ["11"]}})
-        );
-        assert_eq!(
-            component_change("11", false),
-            json!({"components": {"remove": ["11"]}})
-        );
-        assert_eq!(
-            sprint_change(Some("672")),
-            json!({"sprint": [{"id": "672"}]})
-        );
-        assert_eq!(sprint_change(None), json!({"sprint": []}));
-    }
-
-    #[test]
-    fn edit_task_sends_only_what_changed() {
-        let issue = Issue {
-            key: "TRACK-1".into(),
-            summary: "Title".into(),
-            description: Some("Text\n".into()),
-            ..Issue::default()
-        };
-        assert_eq!(task_change(&issue, "Title", "Text"), None);
-        assert_eq!(
-            task_change(&issue, " New title ", "Text"),
-            Some(json!({"summary": "New title"}))
-        );
-        assert_eq!(
-            task_change(&issue, "Title", "More text"),
-            Some(json!({"description": "More text"}))
-        );
-        // An empty title isn't sent: the form asks again.
-        assert_eq!(task_change(&issue, "  ", "Text"), None);
-    }
-
-    #[test]
-    fn deadline_quick_choices() {
-        // Wednesday: Friday two days on, next Monday five, two weeks.
-        let wednesday = (2026, 10, 14);
-        assert_eq!(weekday(wednesday), 2);
-        assert_eq!(
-            deadline_choices(wednesday),
-            vec![
-                ("today", (2026, 10, 14)),
-                ("tomorrow", (2026, 10, 15)),
-                ("friday", (2026, 10, 16)),
-                ("monday", (2026, 10, 19)),
-                ("two-weeks", (2026, 10, 28)),
-            ]
-        );
-        // Thursday: Friday is tomorrow — not twice.
-        assert_eq!(weekday(TODAY), 3);
-        let thursday: Vec<&str> = deadline_choices(TODAY)
-            .iter()
-            .map(|(key, _)| *key)
-            .collect();
-        assert_eq!(thursday, vec!["today", "tomorrow", "monday", "two-weeks"]);
-        // Sunday: next Monday is tomorrow.
-        let sunday = (2026, 10, 18);
-        assert_eq!(weekday(sunday), 6);
-        assert_eq!(
-            deadline_choices(sunday),
-            vec![
-                ("today", (2026, 10, 18)),
-                ("tomorrow", (2026, 10, 19)),
-                ("two-weeks", (2026, 11, 1)),
-            ]
-        );
-        // Across a year.
-        assert_eq!(
-            deadline_choices((2026, 12, 31))[1],
-            ("tomorrow", (2027, 1, 1))
-        );
-    }
-
-    #[test]
-    fn days_as_people_write_them() {
-        assert_eq!(parse_day("2026-10-20", TODAY), Some((2026, 10, 20)));
-        assert_eq!(parse_day("20.10", TODAY), Some((2026, 10, 20)));
-        assert_eq!(parse_day("20/10", TODAY), Some((2026, 10, 20)));
-        assert_eq!(parse_day("20.10.2027", TODAY), Some((2027, 10, 20)));
-        assert_eq!(parse_day("1.3.27", TODAY), Some((2027, 3, 1)));
-        // A day that has passed this year is next year's.
-        assert_eq!(parse_day("10.01", TODAY), Some((2027, 1, 10)));
-        assert_eq!(parse_day("15.10", TODAY), Some((2026, 10, 15)));
-        assert_eq!(parse_day("31.06", TODAY), None);
-        assert_eq!(parse_day("2026-02-30", TODAY), None);
-        assert_eq!(parse_day("soon", TODAY), None);
-        assert_eq!(parse_day("", TODAY), None);
-    }
-
-    #[test]
-    fn points_and_tags_as_people_write_them() {
-        assert_eq!(parse_points("3"), Some(3.0));
-        assert_eq!(parse_points("1,5"), Some(1.5));
-        assert_eq!(parse_points(" 0.5 "), Some(0.5));
-        assert_eq!(parse_points("-1"), None);
-        assert_eq!(parse_points("lots"), None);
-        assert_eq!(facts::points(3.0), "3");
-        assert_eq!(facts::points(0.5), "0.5");
-        assert_eq!(
-            parse_tags("backend, bff;backend\n qa ,,"),
-            vec!["backend".to_string(), "bff".to_string(), "qa".to_string()]
-        );
-        assert!(parse_tags("  ").is_empty());
-    }
-
-    #[test]
-    fn other_fields_values_as_tracker_takes_them() {
-        let number = EditKind::Number { whole: false };
-        let whole = EditKind::Number { whole: true };
-        assert_eq!(parse_value(&number, "2,5", TODAY), Ok(json!(2.5)));
-        assert_eq!(parse_value(&whole, "120", TODAY), Ok(json!(120)));
-        assert!(parse_value(&whole, "2.5", TODAY).is_err());
-        assert!(parse_value(&number, "lots", TODAY).is_err());
-        assert_eq!(
-            parse_value(&EditKind::Date, "20.10", TODAY),
-            Ok(json!("2026-10-20"))
-        );
-        assert!(parse_value(&EditKind::Date, "31.06", TODAY).is_err());
-        assert_eq!(
-            parse_value(&EditKind::Text, "stage", TODAY),
-            Ok(json!("stage"))
-        );
-        // Empty empties the field.
-        assert_eq!(parse_value(&whole, "  ", TODAY), Ok(Value::Null));
-        assert_eq!(
-            other_change("64f1c0a2e4b0a1b2c3d4e5f6--team", json!("Платежи")),
-            json!({"64f1c0a2e4b0a1b2c3d4e5f6--team": "Платежи"})
-        );
-    }
 
     #[test]
     fn properties_by_id() {

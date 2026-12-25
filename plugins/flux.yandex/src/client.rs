@@ -43,7 +43,11 @@ pub enum ClientError {
     TooMany,
     /// 400: Tracker didn't take the request (a query it doesn't know); its words.
     BadRequest(String),
-    /// Anything else: the network, a status with Tracker's words, a response that isn't JSON.
+    /// Another status, with Tracker's words.
+    Status(u16, String),
+    /// No answer: the network, in words.
+    Offline(String),
+    /// Anything else: a response that isn't JSON.
     Other(String),
 }
 
@@ -66,7 +70,13 @@ impl ClientError {
             ClientError::BadRequest(text) if text.is_empty() => {
                 trf("Tracker answered {0}", &[&400])
             }
-            ClientError::BadRequest(text) | ClientError::Other(text) => text.clone(),
+            ClientError::Status(status, text) if text.is_empty() => {
+                trf("Tracker answered {0}", &[status])
+            }
+            ClientError::BadRequest(text)
+            | ClientError::Status(_, text)
+            | ClientError::Offline(text)
+            | ClientError::Other(text) => text.clone(),
         }
     }
 }
@@ -187,7 +197,7 @@ pub fn send(
     }
     let response = request
         .fetch()
-        .map_err(|err| ClientError::Other(err.message()))?;
+        .map_err(|err| ClientError::Offline(err.message()))?;
     if response.status == 429 {
         let wait = retry_after(&response.headers);
         let wait = BACKOFF.with(|backoff| backoff.borrow_mut().strike(now_ms(), wait, jitter()));
@@ -213,14 +223,7 @@ pub fn send(
         404 => Err(ClientError::NotFound),
         429 => Err(ClientError::TooMany),
         400 => Err(ClientError::BadRequest(tracker_words(&json))),
-        status => {
-            let words = tracker_words(&json);
-            Err(ClientError::Other(if words.is_empty() {
-                trf("Tracker answered {0}", &[&status.to_string()])
-            } else {
-                words
-            }))
-        }
+        status => Err(ClientError::Status(status, tracker_words(&json))),
     }
 }
 

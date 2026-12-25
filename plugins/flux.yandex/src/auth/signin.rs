@@ -129,11 +129,7 @@ impl Auth {
     /// Opens Yandex ID's page in the browser and waits for it to come back to `/callback`.
     pub(super) fn start_browser(&mut self, client_id: &str, way: Way) {
         let Some(pkce) = Pkce::new() else {
-            page::status(
-                ACCOUNT_STATUS,
-                &tr("No randomness for the sign-in"),
-                Tone::Error,
-            );
+            self.tell(&tr("No randomness for the sign-in"), Tone::Error);
             return;
         };
         if let Some(pending) = self.pending.take() {
@@ -145,18 +141,19 @@ impl Auth {
                 "The ports {0} are busy: close what uses them and try again",
                 &[&"52580–52582"],
             );
-            page::status(ACCOUNT_STATUS, &message, Tone::Error);
+            self.tell(&message, Tone::Error);
             return;
         };
         let redirect = server::url(port, "/callback");
         let url = authorize_url(client_id, &pkce, Some(&redirect), way == Way::Flux);
         if let Err(err) = system::open_url(&url) {
             server::stop();
-            page::status(ACCOUNT_STATUS, &err, Tone::Error);
+            self.tell(&err, Tone::Error);
             return;
         }
         let notice = waiting_notice(false).send();
         notifications::set_progress(notice, Some(Progress::Indeterminate));
+        self.trouble = None;
         self.pending = Some(Pending {
             pkce,
             client_id: client_id.to_string(),
@@ -198,7 +195,7 @@ impl Auth {
             pending.close();
         }
         server::stop();
-        page::status(ACCOUNT_STATUS, &tr("The sign-in timed out"), Tone::Warning);
+        self.tell(&tr("The sign-in timed out"), Tone::Warning);
     }
 
     /// The browser came back to `/callback`.
@@ -229,11 +226,7 @@ impl Auth {
                 false,
                 &trf("Yandex didn't sign you in: {0}", &[&words]),
             );
-            page::status(
-                ACCOUNT_STATUS,
-                &tr("The sign-in was cancelled"),
-                Tone::Warning,
-            );
+            self.tell(&tr("The sign-in was cancelled"), Tone::Warning);
             return;
         }
         let Some(code) = request.query("code").filter(|_| state_fits) else {
@@ -242,7 +235,7 @@ impl Auth {
                 false,
                 &tr("The answer doesn't belong to this sign-in."),
             );
-            page::status(ACCOUNT_STATUS, &tr("The sign-in failed"), Tone::Error);
+            self.tell(&tr("The sign-in failed"), Tone::Error);
             return;
         };
         match exchange(
@@ -276,7 +269,7 @@ impl Auth {
             }
             Err(err) => {
                 finish(self, false, &err);
-                page::status(ACCOUNT_STATUS, &err, Tone::Error);
+                self.tell(&err, Tone::Error);
             }
         }
     }
@@ -378,16 +371,12 @@ impl Auth {
     /// A debug app: Yandex's page shows a code after the user allows access; the user pastes it.
     pub(super) fn start_code(&mut self, client_id: &str) {
         let Some(pkce) = Pkce::new() else {
-            page::status(
-                ACCOUNT_STATUS,
-                &tr("No randomness for the sign-in"),
-                Tone::Error,
-            );
+            self.tell(&tr("No randomness for the sign-in"), Tone::Error);
             return;
         };
         let url = authorize_url(client_id, &pkce, None, false);
         if let Err(err) = system::open_url(&url) {
-            page::status(ACCOUNT_STATUS, &err, Tone::Error);
+            self.tell(&err, Tone::Error);
             return;
         }
         self.code = Some(CodeSignIn {
