@@ -20,13 +20,16 @@ pub const PAGE: u32 = 100;
 /// The fields a search returns (`?fields=`), exactly what each reader of its tasks needs; the
 /// card asks for the whole task. A server that ignored `fields` sends every field: the readers
 /// still work, and [`Issue::trimmed`](super::model::Issue::trimmed) keeps only these.
-/// The list of the window: grouped by status (and its kind), the deadline.
+/// The list of the window: grouped by status (and its kind), who waits for the user first; the
+/// priority, the deadline.
 pub const LIST_FIELDS: &[&str] = &[
     "key",
     "summary",
     "status",
     "statusType",
+    "priority",
     "deadline",
+    "pendingReplyFrom",
     "updatedAt",
 ];
 /// News by polling: what a notification and automation triggers say.
@@ -333,7 +336,12 @@ pub fn sprints(auth: &Auth, board: &str) -> Result<Vec<Sprint>, ClientError> {
     match client::get(auth, &format!("boards/{board}/sprints")) {
         Ok(value) => parse(value),
         Err(ClientError::NotFound) => Ok(Vec::new()),
-        Err(ClientError::BadRequest(_) | ClientError::Other(_)) => Ok(Vec::new()),
+        Err(
+            ClientError::BadRequest(_)
+            | ClientError::Status(..)
+            | ClientError::Offline(_)
+            | ClientError::Other(_),
+        ) => Ok(Vec::new()),
         Err(err) => Err(err),
     }
 }

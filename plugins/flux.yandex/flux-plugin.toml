@@ -4,8 +4,8 @@
 # PKCE); the organization is found by itself (Yandex 360) or entered — Yandex 360 or Yandex Cloud.
 id = "flux.yandex"
 name = "Yandex Tracker"
-version = "0.6.0"
-api = "0.8"
+version = "0.7.0"
+api = "0.12"
 authors = ["Egor Ageev"]
 description = "Yandex Tracker in Flux: the board of tasks, a task with its links, comments and history, your own agent actions on a task — Take to Work moves it, makes its branch, opens its tabs and hands your agent your prompt at once; links to tasks in code, commits and agent chats."
 repository = "https://github.com/egor4geev/flux-plugins"
@@ -106,7 +106,8 @@ palette = false
 [[tool-windows]]
 id = "tracker"
 title = "Tracker"
-icon = "icons/tracker.svg"
+icon = "icons/board.svg"
+location = "left"
 
 # The board: wide, among the editor's tabs; a card chosen on it opens in the Tracker window.
 [[tool-windows]]
@@ -114,6 +115,14 @@ id = "board"
 title = "Board"
 icon = "icons/board.svg"
 location = "editor"
+
+# A task in a tab of its own: its key names the tab, "task/TRACK-142".
+[[tool-windows]]
+id = "task"
+title = "Task"
+icon = "icons/board.svg"
+location = "editor"
+tabs = true
 
 [[status-items]]
 id = "active-task"

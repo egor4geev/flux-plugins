@@ -359,7 +359,11 @@ impl Auth {
         let before = self.organization.replace(organization.clone());
         match self.check() {
             Err(
-                err @ (ClientError::Forbidden(_) | ClientError::NotFound | ClientError::Other(_)),
+                err @ (ClientError::Forbidden(_)
+                | ClientError::NotFound
+                | ClientError::Status(..)
+                | ClientError::Offline(_)
+                | ClientError::Other(_)),
             ) => {
                 self.organization = before;
                 self.show();
@@ -386,6 +390,11 @@ impl Auth {
     pub(super) fn dialog_answered(&mut self, question: Question, button: Option<u32>) {
         match question {
             Question::OtherWays => self.other_way_chosen(button),
+            Question::SignOut => {
+                if button == Some(0) {
+                    self.sign_out();
+                }
+            }
             Question::ChooseOrganization(found) => {
                 let button = button.map(|button| button as usize);
                 match button {

@@ -360,7 +360,7 @@ impl Tracker {
         if found.changed {
             self.list.stale = true;
             // The list first, then the news: the other windows find it in the cache.
-            if self.shown && self.card.is_none() {
+            if self.shown && self.places.side.is_none() {
                 self.load_list(auth);
                 self.render(auth);
             }

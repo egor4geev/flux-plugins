@@ -420,6 +420,9 @@ def register(router, state):
         followers = [user(person) for person in PEOPLE if person["id"] in ids]
         if followers:
             shown["followers"] = followers
+        pending = [user(person) for person in PEOPLE if person["id"] in task.get("_pending", [])]
+        if pending:
+            shown["pendingReplyFrom"] = pending
         return shown
 
     def task_of(match):

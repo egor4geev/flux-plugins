@@ -34,17 +34,20 @@ offers to sign in again.
 
 ## Tasks
 
-The **Tracker** window on the right (its icon in the launchpad):
+The **Tracker** window on the left (its icon in the launchpad):
 
+- **The search** at the top finds a task by its key or words: yours at once, then all of Tracker's;
+  ↵ opens the first one.
 - **The list**: My Tasks (the query of the settings), Following, a queue's open tasks or a query of
-  your own — the menu at the top; tasks grouped by status.
-- **The card** of a task (a double click, ↵, a link): the key and the title; the status — click it for
-  its transitions; type, priority, assignee, deadline, sprint, the parent task — and after them every
-  other field the task has, as Tracker's own page lists them: the system fields (start and end,
-  estimates and time spent, versions, the QA engineer, the project, the epic…) in Tracker's order,
-  then the queue's own fields, named as Tracker names them (**Fewer Fields** keeps only the main
-  ones). Click a field with ▾ to change it: a person, a date, one value of a list, a line or a number.
-  Then the description; **Links** grouped by relation (subtasks, blocks, depends on, relates…), each opens its card;
+  your own — the menu under the search; tasks grouped by status, the ones that wait for your reply
+  first.
+- **The card** of a task (a click, ↵, a link), beside your code or in a tab of its own (**↗ Open in a
+  Tab**): the title; the status — click it for its transitions; type, priority, assignee, deadline and
+  sprint; **More Fields** — every other field the task has, as Tracker's own page lists them: the
+  system fields (start and end, estimates and time spent, versions, the QA engineer, the project, the
+  epic…) in Tracker's order, then the queue's own fields, named as Tracker names them. Edit, Copy Key,
+  Open in Browser, Log Time and Close are in the card's **⋯** menu. Click a field with ▾ to change it: a person, a date, one value of a list, a line or a number.
+  Then the description; **Links** (the parent task, subtasks, blocks, depends on, relates…), each opens its card;
   **Comments** with a field for a new one (⌘↵ sends) and **History** — who changed what, from what to
   what.
 - **A button per Claude action** of the settings. An action sends Claude its prompt with the task's
@@ -74,27 +77,27 @@ you, status changes of your tasks, and tasks where you're summoned — a notific
 ## The board
 
 **Tracker: Open Task Board** opens the board of tasks as a tab among the editor's tabs, as boards
-are in Tracker: the board's columns side by side, each with the tasks in its statuses — the key
-and the title, the type and the assignee, the priority unless it's the usual one; the task you're
-working on is marked ▶. A task in a status no column takes goes to a last column, Other statuses,
+are in Tracker: the board's columns side by side, each with the tasks in its statuses — the key,
+the priority unless it's the usual one, the assignee's picture, the title, the deadline, the story
+points and the comments; the task you're working on is marked with a clock. A task in a status no column takes goes to a last column, Other statuses,
 rather than out of sight. A scrum board shows its current sprint; a board made of a filter (a queue,
 tags) shows what the filter finds.
 
 - **The board** — the menu in the toolbar lists your boards: your favorite boards first, then all
   the others by name. ☆ next to it makes the shown board a favorite. The tab opens the board you
   chose last — at first, your first favorite, or the most recently changed board.
-- **Filters**, as on Tracker's boards: **Only mine**, then **Assignee**, **Type**, **Priority**,
+- **Filters**, as on Tracker's boards: **Only mine**, and under the filter button **Assignee**, **Type**, **Priority**,
   **Tags** and **Components** — each lists the values the board's tasks have, with how many tasks
   show if you choose it; choose one, then another (the menu stays open, Esc closes it): several values
   of one filter show any of them, the filters together narrow each other. The field in the toolbar
-  filters by words of the key or the title. A column says how many of its tasks show — "2 of 5";
-  × clears the filters. Each board keeps its filter until you change it.
+  filters by words of the key or the title. A line over the columns says how many tasks show —
+  "2 of 5" — and clears the filters. Each board keeps its filter until you change it.
 - **Saved filters** — save the current filter of a board under a name and choose it later from the
   same menu (or delete it there).
 - **Take to Work** — the favorite Claude action of the settings (the one marked On the board; its
-  name is the button's) on the selected task: it moves the task, makes its branch, opens its tabs
+  name is the button's) on the task under the pointer: it moves the task, makes its branch, opens its tabs
   and hands Claude the prompt, as the settings say.
-- A task opens in the Tracker window on the right with a double click or ↵.
+- A task opens in the Tracker window, or in a tab when you keep tasks in tabs.
 - The board refreshes when its tab shows, every two minutes while it shows, and when a task on it
   changes in Flux; ⟳ refreshes it now, the globe opens it in Tracker.
 

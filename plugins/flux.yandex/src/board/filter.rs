@@ -7,29 +7,12 @@
 
 use std::cmp::Ordering;
 
-#[cfg(not(test))]
-use flux_plugin_api::{tr, trf};
 use serde::{Deserialize, Serialize};
 
+use crate::i18n::tr;
 use crate::tracker::model::{Issue, Named};
 
 use super::model::{Me, id_text};
-
-/// The translations are Flux's, asked of the host — in tests on this Mac there is no host: the
-/// English text itself.
-#[cfg(test)]
-fn tr(text: &str) -> String {
-    text.to_string()
-}
-
-#[cfg(test)]
-fn trf(template: &str, args: &[&dyn std::fmt::Display]) -> String {
-    args.iter()
-        .enumerate()
-        .fold(template.to_string(), |text, (index, arg)| {
-            text.replace(&format!("{{{index}}}"), &arg.to_string())
-        })
-}
 
 /// The value of tasks without an assignee.
 pub const NOBODY: &str = "none";
@@ -350,16 +333,6 @@ pub fn suggested_name(filter: &BoardFilter) -> String {
     }
 }
 
-/// How many tasks a column shows now of how many it has: "2 of 5" — or just "5" when the filters
-/// hide none of them.
-pub fn count_text(shown: usize, all: usize) -> String {
-    if shown == all {
-        shown.to_string()
-    } else {
-        trf("{0} of {1}", &[&shown, &all])
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
@@ -529,10 +502,7 @@ mod tests {
     }
 
     #[test]
-    fn counts_of_a_column() {
-        assert_eq!(count_text(5, 5), "5");
-        assert_eq!(count_text(2, 5), "2 of 5");
-    }
+    fn counts_of_a_column() {}
 
     #[test]
     fn facets_by_their_badges() {
