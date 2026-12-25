@@ -1,6 +1,6 @@
 {
   "format": 1,
-  "generated": "2026-12-25T17:10:57Z",
+  "generated": "2026-12-25T17:17:10Z",
   "plugins": [
     {
       "id": "flux.angular",
@@ -78,6 +78,68 @@
       "locales": {
         "ru": {
           "Astro components: highlighting of the frontmatter, markup, expressions, scripts and styles, and the Astro language server with errors, completion, hover and navigation.": "Компоненты Astro: подсветка frontmatter, разметки, выражений, скриптов и стилей и языковой сервер Astro — ошибки, подсказки, описания и навигация."
+        }
+      }
+    },
+    {
+      "id": "flux.cpp",
+      "name": "C / C++",
+      "version": "0.1.0",
+      "api": "0.12",
+      "description": "C and C++: highlighting, and clangd with errors, completion, navigation, refactoring and formatting.",
+      "authors": [
+        "Egor Ageev"
+      ],
+      "repository": "https://github.com/egor4geev/flux-plugins",
+      "categories": [
+        "languages"
+      ],
+      "manifest": "# C and C++ for Flux: highlighting (tree-sitter-c and tree-sitter-cpp compiled to WebAssembly)\n# and clangd with errors, completion, navigation, refactoring and formatting.\nid = \"flux.cpp\"\nname = \"C / C++\"\nversion = \"0.1.0\"\napi = \"0.12\"\nauthors = [\"Egor Ageev\"]\ndescription = \"C and C++: highlighting, and clangd with errors, completion, navigation, refactoring and formatting.\"\nrepository = \"https://github.com/egor4geev/flux-plugins\"\nicon = \"icons/cpp.svg\"\n\n[[languages]]\nid = \"c\"\nname = \"C\"\nextensions = [\"c\"]\ngrammar = \"c\"\nhighlights = \"languages/c/highlights.scm\"\nicon = \"icons/c.svg\"\nicon-color = \"indigo\"\n\n# Headers (`.h`) use the C++ grammar: it handles C headers cleanly without breaking on C++ classes.\n[[languages]]\nid = \"cpp\"\nname = \"C++\"\nextensions = [\"cpp\", \"cc\", \"cxx\", \"c++\", \"hpp\", \"hh\", \"hxx\", \"h++\", \"h\", \"ipp\", \"inl\", \"tpp\", \"txx\", \"ixx\", \"cppm\"]\naliases = [\"c++\", \"cc\", \"cxx\", \"hpp\", \"h\"]\ngrammar = \"cpp\"\nhighlights = \"languages/cpp/highlights.scm\"\nicon = \"icons/cpp.svg\"\nicon-color = \"indigo\"\n\n[[grammars]]\nid = \"c\"\nwasm = \"grammars/c.wasm\"\n\n[[grammars]]\nid = \"cpp\"\nwasm = \"grammars/cpp.wasm\"\n\n[[language-servers]]\nid = \"clangd\"\ncommand = \"clangd\"\nlanguages = [\"c\", \"cpp\"]\ninstall = { github = \"clangd/clangd\", asset = \"clangd-mac-{tag}.zip\", bin = \"clangd\" }\n",
+      "download": "https://github.com/egor4geev/flux-plugins/releases/download/flux.cpp-v0.1.0/flux.cpp-0.1.0.tar.gz",
+      "sha256": "8eda874c196507f8b75be981e2cb5afee6901cb2fc9eb5c08117969bd2212ab4",
+      "size": 351844,
+      "icon_svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 16 16\" fill=\"none\" stroke=\"#000\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\">\n<path d=\"M5.75 6.1a2.45 2.65 0 1 0 0 3.8\"/><path d=\"M7.25 8h2.4M8.45 6.8v2.4M11.65 8h2.4M12.85 6.8v2.4\" stroke-width=\"1.3\"/>\n</svg>\n",
+      "readme": "# C / C++\n\nC and C++: highlighting, and clangd with errors, completion, navigation, refactoring and formatting.\n\n## Files\n\n- **C**: `*.c`.\n- **C++**: `*.cpp`, `*.cc`, `*.cxx`, `*.c++`, `*.hpp`, `*.hh`, `*.hxx`, `*.h++`, `*.h`, `*.ipp`, `*.inl`, `*.tpp`, `*.txx`, `*.ixx`, `*.cppm`.\n\nHeaders (`*.h`) use the C++ grammar so both C and C++ headers highlight cleanly.\n\n## Language server\n\nFlux starts `clangd` when a C or C++ file opens. If `clangd` is already installed (for example, via\nXcode Command Line Tools or Homebrew), Flux uses it; otherwise Flux installs the latest release from\nGitHub into `~/Library/Application Support/flux/servers` (Settings → Language Servers shows where it\ncomes from, and lets you install, update or remove it).\n\n### Project flags (`compile_commands.json`)\n\nTo resolve `#include` paths, preprocessor defines and the C/C++ standard accurately, `clangd` reads\na `compile_commands.json` file in the project root (or in a `build/` folder). That file lists the\ncompiler flags used for each source file.\n\nWith CMake, generate it once when configuring the build:\n\n```sh\ncmake -B build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON\n```\n\nWithout `compile_commands.json`, `clangd` still works using default compiler flags.\n\n`clangd` keeps its index of such a project in `.cache/clangd`. Git ignores it: the folder has a\n`.gitignore` of its own.\n\n## Highlighting\n\n- C grammar and base highlighting query: [tree-sitter-c](https://github.com/tree-sitter/tree-sitter-c) v0.24.2, MIT — `licenses/tree-sitter-c.txt`.\n- C++ grammar and base highlighting query: [tree-sitter-cpp](https://github.com/tree-sitter/tree-sitter-cpp) v0.23.4, MIT — `licenses/tree-sitter-cpp.txt`.\n",
+      "languages": [
+        {
+          "id": "c",
+          "name": "C",
+          "extensions": [
+            "c"
+          ],
+          "file_names": [],
+          "file_patterns": []
+        },
+        {
+          "id": "cpp",
+          "name": "C++",
+          "extensions": [
+            "cpp",
+            "cc",
+            "cxx",
+            "c++",
+            "hpp",
+            "hh",
+            "hxx",
+            "h++",
+            "h",
+            "ipp",
+            "inl",
+            "tpp",
+            "txx",
+            "ixx",
+            "cppm"
+          ],
+          "file_names": [],
+          "file_patterns": []
+        }
+      ],
+      "themes": [],
+      "icon_themes": [],
+      "updated": "2026-12-25",
+      "locales": {
+        "ru": {
+          "C and C++: highlighting, and clangd with errors, completion, navigation, refactoring and formatting.": "C и C++: подсветка и clangd — ошибки, подсказки, навигация, рефакторинг и форматирование."
         }
       }
     },
