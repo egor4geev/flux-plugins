@@ -1,0 +1,44 @@
+# C and C++ for Flux: highlighting (tree-sitter-c and tree-sitter-cpp compiled to WebAssembly)
+# and clangd with errors, completion, navigation, refactoring and formatting.
+id = "flux.cpp"
+name = "C / C++"
+version = "0.1.0"
+api = "0.12"
+authors = ["Egor Ageev"]
+description = "C and C++: highlighting, and clangd with errors, completion, navigation, refactoring and formatting."
+repository = "https://github.com/egor4geev/flux-plugins"
+icon = "icons/cpp.svg"
+
+[[languages]]
+id = "c"
+name = "C"
+extensions = ["c"]
+grammar = "c"
+highlights = "languages/c/highlights.scm"
+icon = "icons/c.svg"
+icon-color = "indigo"
+
+# Headers (`.h`) use the C++ grammar: it handles C headers cleanly without breaking on C++ classes.
+[[languages]]
+id = "cpp"
+name = "C++"
+extensions = ["cpp", "cc", "cxx", "c++", "hpp", "hh", "hxx", "h++", "h", "ipp", "inl", "tpp", "txx", "ixx", "cppm"]
+aliases = ["c++", "cc", "cxx", "hpp", "h"]
+grammar = "cpp"
+highlights = "languages/cpp/highlights.scm"
+icon = "icons/cpp.svg"
+icon-color = "indigo"
+
+[[grammars]]
+id = "c"
+wasm = "grammars/c.wasm"
+
+[[grammars]]
+id = "cpp"
+wasm = "grammars/cpp.wasm"
+
+[[language-servers]]
+id = "clangd"
+command = "clangd"
+languages = ["c", "cpp"]
+install = { github = "clangd/clangd", asset = "clangd-mac-{tag}.zip", bin = "clangd" }
