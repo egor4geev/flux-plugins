@@ -41,6 +41,19 @@ pub struct AccountView {
     pub photo: Option<String>,
     /// Sign Out was confirmed: Telegram is ending the session.
     pub signing_out: bool,
+    #[serde(default)]
+    pub connection: Connection,
+}
+
+/// How an account's connection to Telegram is, the worst last.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Connection {
+    #[default]
+    Ready,
+    /// The computer is offline.
+    Waiting,
+    /// The helper ends again and again.
+    Losing,
 }
 
 impl AccountView {
@@ -209,6 +222,11 @@ pub enum Request {
     Hello,
     /// Add Account: start a sign-in (or show the one in progress).
     AddAccount,
+    /// Send a message that failed once more.
+    ResendMessage {
+        key: ChatKey,
+        message: String,
+    },
     /// Use Phone Number on the QR screen.
     UsePhone,
     /// Sign In with QR Code: from the phone or the code screen back to the QR code.
@@ -525,6 +543,11 @@ pub enum Note {
     Chats { account: String, rows: Vec<ChatRow> },
     /// A chat's header: to the windows that have the chat open, when it changed.
     Header { key: ChatKey, header: ChatHeader },
+    /// The agents' messages waiting for the user's word, by call, whole: to every window when they
+    /// changed, each over the field of its chat.
+    Cards {
+        cards: Vec<(u64, crate::claude::Card)>,
+    },
     /// Changes of a chat's feed, in order: to the windows that have the chat open. The window
     /// hands them to its conversation as they are (`conversation::update`).
     Feed { key: ChatKey, changes: Vec<Change> },
@@ -1518,6 +1541,7 @@ mod tests {
             color: 0,
             photo: None,
             signing_out: false,
+            connection: Connection::Ready,
         };
         let labels = account_labels(&[
             account("a", "Egor Ageev", "+7 ••• •••-••-12"),

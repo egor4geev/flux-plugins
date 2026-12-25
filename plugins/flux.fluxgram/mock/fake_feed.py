@@ -17,7 +17,7 @@ photos), `cancelDownloadFile`.
   included; a negative `offset` adds newer ones; the first call of a chat gives only one message,
   as TDLib does before it has the history at hand.
 - Sending: a pending message with a temporary id, then `updateMessageSendSucceeded` after 0.5 s (a
-  file named with "FAIL" — `updateMessageSendFailed`); in a chat with someone online, they read it
+  file or a text named with "FAIL" — `updateMessageSendFailed`, and `resendMessages` sends it); in a chat with someone online, they read it
   2 s later (`updateChatReadOutbox`).
 - `FAKE_DOWNLOAD_SECONDS` (1 by default): how long a large file downloads, in `updateFile` steps;
   `FAKE_TYPING=<seconds>`: someone types in the open chats that often.
@@ -702,8 +702,12 @@ def content_of(client, chat_id: int, content: dict, temporary: int) -> dict:
                          "document": local}}
 
 
+# What didn't go, by its temporary id: `resendMessages` sends it once more.
+FAILED: dict[int, tuple[dict, dict]] = {}
+
+
 def send_one(client, request: dict, chat_id: int, content: dict, album: str = "0",
-             sent_album: str = "0") -> dict:
+             sent_album: str = "0", again: bool = False) -> dict:
     """A pending message now; the server's (or a failure) in half a second. An album's items: the
     pending ones share TDLib's local album id (negative), the sent ones the server's."""
     with fake_world.LOCK:
@@ -725,8 +729,11 @@ def send_one(client, request: dict, chat_id: int, content: dict, album: str = "0
     client.send({"@type": "updateNewMessage", "message": pending})
     path = ((content.get("photo") or content.get("document") or {}).get("path")) or ""
 
+    words = str((content.get("text") or {}).get("text") or "") if isinstance(content.get("text"), dict) else ""
+
     def done() -> None:
-        if "FAIL" in os.path.basename(path):
+        if not again and ("FAIL" in os.path.basename(path) or "FAIL" in words):
+            FAILED[temporary + 7] = (request, content)
             failed = dict(pending, id=temporary + 7, sending_state={
                 "@type": "messageSendingStateFailed", "error": {"@type": "error", "code": 400,
                                                                 "message": "FILE_PART_INVALID"},
@@ -759,6 +766,16 @@ def send_message(client, request: dict) -> None:
     chat_id = int(request["chat_id"])
     pending = send_one(client, request, chat_id, request.get("input_message_content") or {})
     client.answer(request, pending)
+
+
+@handler("resendMessages")
+def resend_messages(client, request: dict) -> None:
+    chat_id = int(request["chat_id"])
+    found = [(int(i), FAILED.pop(int(i))) for i in request.get("message_ids") or [] if int(i) in FAILED]
+    client.send({"@type": "updateDeleteMessages", "chat_id": chat_id, "message_ids": [i for i, _ in found],
+                 "is_permanent": True, "from_cache": False})
+    sent = [send_one(client, asked, chat_id, content, again=True) for _, (asked, content) in found]
+    client.answer(request, {"@type": "messages", "total_count": len(sent), "messages": sent})
 
 
 @handler("sendMessageAlbum")

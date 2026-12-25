@@ -5,8 +5,8 @@
 # the windows draw them.
 id = "flux.fluxgram"
 name = "FluxGram"
-version = "0.6.1"
-api = "0.10"
+version = "0.7.0"
+api = "0.12"
 authors = ["Egor Ageev"]
 description = "Unofficial Telegram client: works through the Telegram API. Your chats and groups in Flux — several accounts, only the chats you add."
 repository = "https://github.com/egor4geev/flux-plugins"
@@ -93,24 +93,28 @@ location = "settings"
 [[tool-windows]]
 id = "profile"
 title = "Profile"
+icon = "icons/info.svg"
 location = "dialog"
 
 # Hide Chat when the hidden chats aren't open: the phrase that hides it.
 [[tool-windows]]
 id = "hide-chat"
 title = "Hide Chat"
+icon = "icons/hidden.svg"
 location = "dialog"
 
 # Adding an account: the QR code for the phone's camera, or the number, the code and the password.
 [[tool-windows]]
 id = "sign-in"
-title = "Add Account"
+title = "Add Telegram Account"
+icon = "icons/fluxgram.svg"
 location = "dialog"
 
 # Agent Memory dialog (experimental, 0.5.0): inspect, add, remove, or clear encrypted notes for a chat.
 [[tool-windows]]
 id = "chat-memory"
 title = "Agent Memory"
+icon = "icons/note.svg"
 location = "dialog"
 
 # Agents' tools (src/claude.rs): coding agent sessions of the window get them as

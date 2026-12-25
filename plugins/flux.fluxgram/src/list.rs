@@ -1,19 +1,15 @@
-//! The FluxGram window on the left (part 3, mockup A): the chats of every account in one list
-//! ([`merge`]: the pinned first, then the newest), FluxGram's folders over it as chips (All, the
-//! user's folders with their unread counts, + and the shown folder's ⋯: Rename…, Delete Folder),
-//! a search over the folder shown, the chats as rows of two lines — the picture, the title, the
-//! time, the last message (or the draft), the unread count (dim when muted), pinned and muted
-//! marks — and Add Chat: a popup that searches the chats (people, bots, groups, channels) of
-//! every account ([`Request::SearchChats`] each → [`Note::Found`](crate::model::Note::Found)),
-//! grouped by account when there are several; the same popup is Forward's picker (part 5): one
+//! The FluxGram window on the left (part 3): the chats of the accounts in one list ([`merge`]: the
+//! pinned first, then the newest). In the window's header — the account shown (all of them, or
+//! one), Add Chat, ⋯; under it the search and FluxGram's folders as chips (All, the user's folders
+//! with their unread counts, +); the chats as rows of two lines — the picture, the title, the time,
+//! the last message (or the draft), the unread count (dim when muted), pinned, muted and "available
+//! to agents" marks ([`draw`]). A row opens its chat's tab; its ⋯ opens a menu under it: Available
+//! to agents (never a hidden chat's), Mute (a choice: an hour, 8 hours, 2 days, for good) or
+//! Unmute, Mark as Read / Unread, the folders, the profile, a bot's Stop, Hide, Remove. Add Chat is
+//! a page in place of the list ([`add`]). Forward's picker (part 5) is the list's too: one
 //! account's chats — Saved Messages, the list's, then what the search finds — and the choice opens
-//! the chat's tab with the messages to forward ([`Go::Forward`]). A row opens its chat's tab; its actions put it in a folder
-//! (or take it out of the one shown), hide it, remove it from the list; its ⋯ (part 5) opens a menu
-//! under it — Mark as Read / Unread, Mute (a choice: an hour, 8 hours, 2 days, for good) or
-//! Unmute, Add to Folder…, Available to Claude (part 6: checked while Claude may read the chat;
-//! never a hidden chat's) — and a chat available to Claude has Claude's mark after its title
-//! (the `claude` icon, in Claude's color). The unread messages count
-//! on the window's launchpad icon and put a dot on the chats' tabs (`ui::set_badge`).
+//! the chat's tab with the messages to forward ([`Go::Forward`]). The unread messages count on the
+//! window's launchpad icon and put a dot on the chats' tabs (`ui::set_badge`).
 //!
 //! The rows come from the service whole, per account ([`Note::Chats`](crate::model::Note::Chats):
 //! tens of rows, sent only when they changed), and so do the folders
@@ -28,36 +24,33 @@
 //! otherwise: no rows, no counts, no marks. Hide Chat (a row's action, a tab's ⋯) needs the
 //! phrase: the open list's, or one typed in the Hide Chat dialog ([`HIDE`]).
 
+mod add;
+mod draw;
+
 use std::collections::HashMap;
 use std::time::Duration;
 
 use flux_plugin_api::UiEvent;
-use flux_plugin_api::conversation::Delivery;
 use flux_plugin_api::dialog::{Ask, AskText};
-use flux_plugin_api::host::ui::{self, ElementKind, RowAction, Span, TreeRow, TreeSpec, View};
+use flux_plugin_api::host::ui::{self, Style, View};
 use flux_plugin_api::system::{self, LocalTime};
 use flux_plugin_api::view::*;
-use flux_plugin_api::{notify, picker, service, timers, tr, trf};
+use flux_plugin_api::{picker, service, timers, tr, trf};
 
 use crate::chat::{CHAT, Forward, MORE};
 use crate::chats::{Folder, FolderAsk, HiddenAsk, HiddenRow, HiddenTold, folder_name};
-use crate::claude::ClaudeAsk;
 use crate::hidden;
-use crate::model::{AccountView, ChatKey, ChatRow, FoundChat, Request, Snapshot, account_labels};
+use crate::model::{AccountView, ChatKey, ChatRow, FoundChat, Request, Snapshot};
 use crate::window::MAIN;
+use add::Adding;
 
-/// The Add Chat buttons: under the list, and in the middle of an empty one.
-const ADD_CHAT: &str = "main-add-chat";
-const ADD_FIRST_CHAT: &str = "main-add-first-chat";
 /// The search field over the list, and the list.
 const SEARCH: &str = "main-search";
 const CHATS: &str = "main-chats";
-/// The folders' chips over the list: All, a folder (`main-folder/<id>`), New Folder (+) and the
-/// shown folder's ⋯.
+/// The folders' chips over the list: All, a folder (`main-folder/<id>`), New Folder (+).
 const FOLDER_ALL: &str = "main-folder/all";
 const FOLDER: &str = "main-folder/";
 const FOLDER_NEW: &str = "main-folder-new";
-const FOLDER_MORE: &str = "main-folder-more";
 /// Settings' hidden chats: the current phrase, the new one, Save, Forget Hidden Chats.
 const SETTINGS_CURRENT: &str = "hidden-current";
 const SETTINGS_PHRASE: &str = "hidden-phrase";
@@ -94,25 +87,29 @@ pub enum Go {
     Mute(ChatKey, Option<i64>),
     /// Stop the chat's bot, asked first (a row's ⋯; part 5).
     StopBot(ChatKey),
+    /// Sign out of the account, asked first (the header's account ⌄).
+    SignOut(String),
+    /// The chat's profile; its Agent Memory (a row's ⋯).
+    Profile(ChatKey),
+    Memory(ChatKey),
 }
 
-/// The Add Chat popup: a search per account; or the Forward picker (part 5).
+/// The Forward picker (part 5).
 struct Popup {
     /// The picker's id.
     id: u64,
-    /// The accounts' searches, in the accounts' order.
-    searches: Vec<Searched>,
-    /// The Forward picker's messages: one search, of their account's chats; the choice gets
-    /// them.
-    forward: Option<Forward>,
-    /// The query typed: the Forward picker shows the list's chats that have it.
+    /// One search, of the messages' account's chats: Telegram forwards only within one.
+    search: Searched,
+    /// The messages the choice gets.
+    forward: Forward,
+    /// The query typed: the list's chats that have it are shown.
     query: String,
 }
 
-/// An account's search of the Add Chat popup.
+/// An account's search of its chats (Add Chat, Forward).
 struct Searched {
     account: String,
-    /// The heading of its chats: the account's first name, with two accounts or more.
+    /// What tells the account apart, with two accounts or more.
     group: Option<String>,
     /// The latest query's request: older answers are stale.
     request: u64,
@@ -128,14 +125,13 @@ enum Naming {
     Rename(u64),
 }
 
-/// A row's kind: its actions.
+/// Where a row stands.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RowKind {
-    /// In the list: Add to Folder…, Hide, Remove from FluxGram.
     Listed,
-    /// In the folder shown: Remove from Folder in Remove's place.
+    /// In the folder shown.
     InFolder,
-    /// A hidden chat (the hidden chats are open here): marked; Unhide, Remove.
+    /// A hidden chat (the hidden chats are open here): marked.
     Hidden,
 }
 
@@ -171,8 +167,8 @@ struct Hidden {
     /// The Hide Chat dialog.
     dialog: Option<HideDialog>,
     /// The views set: an unchanged one isn't set again.
-    settings_view: Option<View>,
-    dialog_view: Option<View>,
+    settings_view: Option<(View, Vec<Style>)>,
+    dialog_view: Option<(View, Vec<Style>)>,
 }
 
 /// The Hide Chat dialog: the chat, the phrase typed, a wrong one, the service working.
@@ -198,18 +194,21 @@ pub struct List {
     naming: Option<(u64, Naming)>,
     /// Delete the folder? on show: the question's id, the folder.
     delete_asked: Option<(u64, u64)>,
-    /// The folders' menu of a chat (its id, the chat); the shown folder's ⋯ (its id, the folder).
+    /// The folders' menu of a chat (its id, the chat).
     folder_menu: Option<(u64, ChatKey)>,
-    folder_actions: Option<(u64, u64)>,
+    /// The header's menu on show: the account ⌄ or ⋯.
+    header_menu: Option<u64>,
     /// A row's ⋯ menu on show, and its Mute choice (part 5): the picker, the chat.
     row_menu: Option<(u64, ChatKey)>,
     mute_menu: Option<(u64, ChatKey)>,
     /// The search field's text.
     filter: String,
-    /// The window is on screen: the popup opens under its Add Chat button.
+    /// The window is on screen.
     shown: bool,
-    /// The Add Chat button of the view set, if any.
-    anchor: Option<&'static str>,
+    /// The account whose chats are shown in this window (not saved); none — every account's.
+    account: Option<String>,
+    /// Add Chat in place of the list.
+    adding: Option<Adding>,
     popup: Option<Popup>,
     /// The last request's id.
     requests: u64,
@@ -222,7 +221,7 @@ pub struct List {
     /// The hidden chats here.
     hidden: Hidden,
     /// The view set, so an unchanged one isn't set again.
-    view: Option<View>,
+    view: Option<(View, Vec<Style>)>,
 }
 
 impl List {
@@ -236,12 +235,13 @@ impl List {
             naming: None,
             delete_asked: None,
             folder_menu: None,
-            folder_actions: None,
+            header_menu: None,
             row_menu: None,
             mute_menu: None,
             filter: String::new(),
             shown: false,
-            anchor: None,
+            account: None,
+            adding: None,
             popup: None,
             requests: 0,
             found_titles: HashMap::new(),
@@ -256,6 +256,13 @@ impl List {
     pub fn state(&mut self, state: &Snapshot) {
         self.accounts = state.accounts.clone();
         let accounts = &self.accounts;
+        let known = |key: &String| accounts.iter().any(|account| account.key == *key);
+        if !self.account.as_ref().is_none_or(known) {
+            self.account = None;
+        }
+        if accounts.is_empty() && self.adding.take().is_some() {
+            ui::set_title(MAIN, "");
+        }
         self.lists
             .retain(|key, _| accounts.iter().any(|account| &account.key == key));
         self.hidden
@@ -274,16 +281,11 @@ impl List {
         self.sync_badges();
     }
 
-    /// An account's answer to the Add Chat popup's `request`; a stale one is dropped.
+    /// An account's answer to a search of Add Chat or Forward; a stale one is dropped.
     pub fn found(&mut self, request: u64, chats: Vec<FoundChat>) {
-        let Some(popup) = self.popup.as_mut() else {
-            return;
-        };
-        let Some(search) = popup
-            .searches
-            .iter_mut()
-            .find(|search| search.request == request)
-        else {
+        let page = self.adding.iter_mut().flat_map(|page| &mut page.searches);
+        let picker = self.popup.iter_mut().map(|popup| &mut popup.search);
+        let Some(search) = page.chain(picker).find(|search| search.request == request) else {
             return;
         };
         for chat in &chats {
@@ -292,8 +294,12 @@ impl List {
         }
         search.chats = chats;
         search.answered = true;
-        let loading = popup.searches.iter().any(|search| !search.answered);
-        picker::update(popup.id, items_of(popup, &self.lists), loading);
+        match &self.popup {
+            Some(popup) if popup.search.request == request => {
+                picker::update(popup.id, items_of(popup, &self.lists), false);
+            }
+            _ => self.render(),
+        }
     }
 
     /// FluxGram's folders, whole (the service's word).
@@ -366,54 +372,6 @@ impl List {
             false => menu.under(MAIN, &row_anchor(key)),
         };
         self.folder_menu = Some((menu.open(), key.clone()));
-    }
-
-    /// A row's ⋯ (part 5): its menu under the row — Mark as Read or Unread, Mute… or Unmute, Add
-    /// to Folder… (not a hidden chat's: the folders are plaintext), a bot's Stop Bot or Restart
-    /// Bot.
-    fn row_menu(&mut self, key: &ChatKey) {
-        let hidden = self.is_hidden_row(key);
-        let row = self
-            .lists
-            .get(&key.account)
-            .and_then(|rows| rows.iter().find(|row| row.chat == key.chat))
-            .or_else(|| {
-                self.hidden
-                    .rows
-                    .iter()
-                    .find(|found| found.account == key.account && found.row.chat == key.chat)
-                    .map(|found| &found.row)
-            });
-        let Some(row) = row else {
-            return;
-        };
-        let mut items = vec![
-            match row.unread > 0 {
-                true => picker::item("read", &tr("Mark as Read")).icon("check"),
-                false => picker::item("unread", &tr("Mark as Unread")).icon("icons/unread.svg"),
-            },
-            match row.muted {
-                true => picker::item("unmute", &tr("Unmute")).icon("bell"),
-                false => picker::item("mute", &tr("Mute")).icon("icons/muted.svg"),
-            },
-        ];
-        if !hidden {
-            items.push(picker::item("folder", &tr("Add to Folder…")).icon("folder-plus"));
-            // Available to agents: never a hidden chat; ✓ while it is on.
-            let icon = if row.claude { "check" } else { "agents" };
-            items.push(picker::item(CLAUDE_ITEM, &tr("Available to agents")).icon(icon));
-        }
-        if row.bot {
-            items.push(match row.blocked {
-                true => picker::item("restart-bot", &tr("Restart Bot")).icon("update"),
-                false => picker::item("stop-bot", &tr("Stop Bot")).icon("close"),
-            });
-        }
-        let id = picker::Picker::menu()
-            .items(items)
-            .under(MAIN, &row_anchor(key))
-            .open();
-        self.row_menu = Some((id, key.clone()));
     }
 
     /// The chat of the list is available to Claude (part 6).
@@ -693,125 +651,55 @@ impl List {
         self.sync_badges();
     }
 
-    /// Add Chat… (the command, the window's button): the popup of every account's people and
-    /// groups.
-    pub fn add_chat(&mut self) {
-        if self.accounts.is_empty() {
-            notify::info(&tr("Sign in to Telegram to add chats."));
-            return;
-        }
-        let mut popup = picker::Picker::new(&tr("Search people and groups"))
-            .live()
-            .loading()
-            .empty_text(&tr("No people or groups found"));
-        if let Some(anchor) = self.anchor.filter(|_| self.shown) {
-            popup = popup.under(MAIN, anchor);
-        }
-        let several = self.accounts.len() > 1;
-        let labels = account_labels(&self.accounts);
-        let searches = self
-            .accounts
-            .iter()
-            .map(|account| Searched {
-                account: account.key.clone(),
-                group: several.then(|| labels[&account.key].clone()),
-                request: 0,
-                answered: false,
-                chats: Vec::new(),
-            })
-            .collect();
-        self.popup = Some(Popup {
-            id: popup.open(),
-            searches,
-            forward: None,
-            query: String::new(),
-        });
-        self.search_all("");
-    }
-
     /// Forward (part 5): the picker of a chat of the messages' account (Telegram forwards only
     /// within one) — Saved Messages on top, then FluxGram's list, then the account's other chats
     /// the search finds.
     pub fn forward(&mut self, forward: Forward) {
-        let popup = picker::Picker::new(&tr("Forward to…"))
+        let picker = picker::Picker::new(&tr("Forward to…"))
             .live()
             .loading()
             .empty_text(&tr("No chats found"));
-        let searches = vec![Searched {
+        let search = Searched {
             account: forward.from.account.clone(),
             group: None,
             request: 0,
             answered: false,
             chats: Vec::new(),
-        }];
-        let popup = Popup {
-            id: popup.open(),
-            searches,
-            forward: Some(forward),
+        };
+        self.popup = Some(Popup {
+            id: picker.open(),
+            search,
+            forward,
             query: String::new(),
-        };
-        // The list's chats at once; the search's join them.
-        picker::update(popup.id, items_of(&popup, &self.lists), true);
-        self.popup = Some(popup);
-        self.search_all("");
+        });
+        self.search_to_forward("");
     }
 
-    /// The popup's query changed.
+    /// The Forward picker's query changed.
     pub fn picker_query(&mut self, picker: u64, query: &str) {
-        let Some(popup) = self.popup.as_mut().filter(|popup| popup.id == picker) else {
-            return;
-        };
-        popup.query = query.trim().to_string();
-        // What it shows stays until the answers: the spinner says they're on their way.
-        picker::update(popup.id, items_of(popup, &self.lists), true);
-        self.search_all(query.trim());
-    }
-
-    /// The popup's query to every account: a request each.
-    fn search_all(&mut self, query: &str) {
-        let Some(popup) = self.popup.as_mut() else {
-            return;
-        };
-        for search in &mut popup.searches {
-            self.requests += 1;
-            search.request = self.requests;
-            search.answered = false;
-            ask(Request::SearchChats {
-                account: search.account.clone(),
-                query: query.to_string(),
-                request: search.request,
-            });
+        if self.popup.as_ref().is_some_and(|popup| popup.id == picker) {
+            self.search_to_forward(query.trim());
         }
     }
 
-    /// A popup closed: the Add Chat popup's chat, a folders' menu's choice, or none.
+    /// The list's chats at once; the search's join them.
+    fn search_to_forward(&mut self, query: &str) {
+        let Some(popup) = self.popup.as_mut() else {
+            return;
+        };
+        popup.query = query.to_string();
+        self.requests += 1;
+        popup.search.ask(self.requests, query);
+        picker::update(popup.id, items_of(popup, &self.lists), true);
+    }
+
+    /// A menu's choice, the Forward picker's chat, or none: it closed.
     pub fn picker_chosen(&mut self, picker: u64, key: Option<String>) -> Vec<Go> {
+        if self.header_menu.take_if(|id| *id == picker).is_some() {
+            return key.map_or_else(Vec::new, |choice| self.header_chosen(&choice));
+        }
         if let Some((_, chat)) = self.row_menu.take_if(|(id, _)| *id == picker) {
-            match key.as_deref() {
-                Some("read") => ask(Request::MarkRead {
-                    key: chat,
-                    read: true,
-                }),
-                Some("unread") => ask(Request::MarkRead {
-                    key: chat,
-                    read: false,
-                }),
-                Some("mute") => self.mute_menu(&chat),
-                Some("unmute") => return vec![Go::Mute(chat, None)],
-                Some("folder") => self.folder_menu(&chat, false),
-                Some(CLAUDE_ITEM) => {
-                    let on = !self.claude_on(&chat);
-                    ask(Request::Claude(ClaudeAsk::Set { key: chat, on }))
-                }
-                // A bot's (part 5): Stop asks first, as the tab's ⋯ does.
-                Some("stop-bot") => return vec![Go::StopBot(chat)],
-                Some("restart-bot") => ask(Request::BotStart {
-                    key: chat,
-                    restart: true,
-                }),
-                _ => {}
-            }
-            return Vec::new();
+            return key.map_or_else(Vec::new, |choice| self.row_chosen(chat, &choice));
         }
         if let Some((_, chat)) = self.mute_menu.take_if(|(id, _)| *id == picker) {
             return match key.and_then(|seconds| seconds.parse::<i64>().ok()) {
@@ -838,50 +726,13 @@ impl List {
             }
             return Vec::new();
         }
-        if let Some((_, folder)) = self.folder_actions.take_if(|(id, _)| *id == picker) {
-            match key.as_deref() {
-                Some("rename") => self.ask_name(Naming::Rename(folder)),
-                Some("delete") => self.confirm_delete(folder),
-                _ => {}
-            }
-            return Vec::new();
-        }
         let Some(popup) = self.popup.take_if(|popup| popup.id == picker) else {
             return Vec::new();
         };
-        let Some(key) = key.as_deref().and_then(ChatKey::parse) else {
-            return Vec::new();
-        };
-        if let Some(forward) = popup.forward {
-            return vec![Go::Forward(key, forward)];
+        match key.as_deref().and_then(ChatKey::parse) {
+            Some(key) => vec![Go::Forward(key, popup.forward)],
+            None => Vec::new(),
         }
-        let added = popup
-            .searches
-            .iter()
-            .filter(|search| search.account == key.account)
-            .flat_map(|search| &search.chats)
-            .any(|found| found.chat == key.chat && found.added);
-        if !added {
-            ask(Request::AddChat { key: key.clone() });
-        }
-        // In a folder: the chat goes into it too (after the list has it: the requests keep their
-        // order).
-        if let Some(folder) = self
-            .current_folder()
-            .filter(|folder| !folder.chats.contains(&key))
-        {
-            ask(Request::Folders(FolderAsk::Add {
-                id: folder.id,
-                key: key.clone(),
-            }));
-        }
-        // The chat is shown: the search that would hide it goes.
-        let title = self.title(&key).unwrap_or_default();
-        if !self.filter.is_empty() && !matches(&title, &self.filter) {
-            self.filter.clear();
-            self.render();
-        }
-        vec![Go::Open(key)]
     }
 
     /// A timer of the list fired (one it started); false — not the list's.
@@ -901,13 +752,28 @@ impl List {
 
     /// The user did something in the window.
     pub fn ui(&mut self, element: &str, event: UiEvent) -> Vec<Go> {
+        if let Some(go) = self.adding_ui(element, &event) {
+            return go;
+        }
         match (element, event) {
-            ("main-add", UiEvent::Clicked) => vec![Go::AddAccount],
-            (ADD_CHAT | ADD_FIRST_CHAT, UiEvent::Clicked) => {
+            (draw::ADD_ACCOUNT, UiEvent::Clicked) => vec![Go::AddAccount],
+            (draw::ADD_CHAT | draw::ADD_FIRST_CHAT, UiEvent::Clicked) => {
                 self.add_chat();
                 Vec::new()
             }
+            (draw::ACCOUNTS, UiEvent::Clicked) => {
+                self.accounts_menu();
+                Vec::new()
+            }
+            (draw::MORE, UiEvent::Clicked) => {
+                self.more_menu();
+                Vec::new()
+            }
             (SEARCH, UiEvent::Changed(text)) => self.search_changed(text, false),
+            // Esc empties the search: the whole list again, the hidden chats out of sight.
+            (SEARCH, UiEvent::Cancelled) if !self.filter.is_empty() => {
+                self.search_changed(String::new(), false)
+            }
             // ↵ in the search: the text tried at once, and the first chat found.
             (SEARCH, UiEvent::Submitted(text)) => {
                 let mut go = self.search_changed(text, true);
@@ -916,7 +782,7 @@ impl List {
                         .first()
                         .map(|(account, row)| Go::OpenHidden(ChatKey::new(account, row.chat)))
                 } else {
-                    self.shown_rows()
+                    self.rows()
                         .into_iter()
                         .find(|(_, row)| matches(&row.title, &self.filter))
                         .map(|(account, row)| Go::Open(ChatKey::new(account, row.chat)))
@@ -929,28 +795,14 @@ impl List {
                 Some(key) => vec![Go::Open(key)],
                 None => Vec::new(),
             },
-            (CHATS, UiEvent::RowAction((key, action))) => {
-                match (ChatKey::parse(&key), action.as_str()) {
-                    (Some(key), "remove") => ask(Request::RemoveChat { key }),
-                    (Some(key), "hide") => self.hide(&key),
-                    (Some(key), "unhide") => self.unhide(&key),
-                    (Some(key), "folder") => self.folder_menu(&key, false),
-                    (Some(key), "more") => self.row_menu(&key),
-                    (Some(key), "unfolder") => {
-                        if let Some(id) = self.current_folder().map(|folder| folder.id) {
-                            ask(Request::Folders(FolderAsk::Remove { id, key }));
-                        }
-                    }
-                    _ => {}
+            (CHATS, UiEvent::RowAction((key, _))) => {
+                if let Some(key) = ChatKey::parse(&key) {
+                    self.row_menu(&key);
                 }
                 Vec::new()
             }
             (FOLDER_NEW, UiEvent::Clicked) => {
                 self.ask_name(Naming::New(None));
-                Vec::new()
-            }
-            (FOLDER_MORE, UiEvent::Clicked) => {
-                self.folder_more();
                 Vec::new()
             }
             (element, UiEvent::Clicked) => {
@@ -970,32 +822,7 @@ impl List {
 
     /// Draws the window.
     pub fn render(&mut self) {
-        let (root, anchor) = if self.accounts.is_empty() {
-            let root =
-                column(
-                    "main-root",
-                    [
-                        text(
-                            "main-empty",
-                            [span(&tr("Sign in to Telegram to see your chats here."))
-                                .tone(Tone::Dim)],
-                        ),
-                        row(
-                            "main-buttons",
-                            [button("main-add", &tr("Add Account"))
-                                .icon("plus")
-                                .primary()
-                                .into()],
-                        ),
-                    ],
-                );
-            (root, None)
-        } else {
-            let (root, anchor) = self.list_view();
-            (root, Some(anchor))
-        };
-        self.anchor = anchor;
-        let view = root.into_view();
+        let view = self.draw().into_styled_view();
         self.sync_midnight();
         // Settings' block has its view before its page opens.
         if self.hidden.settings_view.is_none() {
@@ -1004,107 +831,11 @@ impl List {
         if self.view.as_ref() == Some(&view) {
             return;
         }
-        ui::set_view(MAIN, &view);
+        ui::set_styled_view(MAIN, &view.0, &view.1);
         self.view = Some(view);
     }
 
     // --- Inside ---
-
-    /// The list of every account's chats: the folders, the search, the rows of the folder shown
-    /// (or the hidden chats), Add Chat; with the Add Chat button the popup opens under.
-    fn list_view(&self) -> (Element, &'static str) {
-        let open = self.hidden.unlocked.is_some();
-        let loading = self
-            .accounts
-            .iter()
-            .any(|account| !self.lists.contains_key(&account.key));
-        let rows = self.rows();
-        let no_chats = !loading && rows.is_empty();
-        let mut children = Vec::new();
-        // The folders, once there is something to put in them.
-        if !no_chats || !self.folders.is_empty() || self.created.is_some() {
-            children.push(self.chips(&rows));
-        }
-        let folder = self.current_folder();
-        let shown: Vec<(&str, &ChatRow)> = match folder {
-            None => rows,
-            Some(folder) => rows
-                .into_iter()
-                .filter(|(account, row)| in_folder(folder, account, row.chat))
-                .collect(),
-        };
-        // The search, where a phrase may be typed, when one is set.
-        let search = || text_field(SEARCH, &self.filter, Some(&tr("Search chats")));
-        let quiet = !open && self.filter.is_empty();
-        let anchor = if no_chats && folder.is_none() && quiet {
-            // No chats yet: what to do about it, in the middle.
-            if self.hidden.set {
-                children.push(search());
-            }
-            children.push(text(
-                "main-no-chats",
-                [span(&tr("Add the chats you want to see in Flux.")).tone(Tone::Dim)],
-            ));
-            children.push(add_first_chat());
-            ADD_FIRST_CHAT
-        } else if folder.is_some() && shown.is_empty() && !loading && quiet {
-            // An empty folder: how to fill it.
-            if self.hidden.set {
-                children.push(search());
-            }
-            children.push(text(
-                "main-folder-empty",
-                [span(&tr("Add chats to this folder"))],
-            ));
-            children.push(text(
-                "main-folder-how",
-                [span(&tr("From a chat's row or its ⋯ menu: Add to Folder.")).tone(Tone::Dim)],
-            ));
-            children.push(add_first_chat());
-            ADD_FIRST_CHAT
-        } else {
-            // The list, or its place while it loads.
-            children.push(search());
-            if open {
-                children.push(self.hidden_tree());
-            } else {
-                let kind = if folder.is_some() {
-                    RowKind::InFolder
-                } else {
-                    RowKind::Listed
-                };
-                children.push(self.tree(&shown, kind, loading));
-            }
-            children.push(row(
-                "main-footer",
-                [button(ADD_CHAT, &tr("Add Chat")).icon("plus").into()],
-            ));
-            ADD_CHAT
-        };
-        (column("main-root", children), anchor)
-    }
-
-    /// Every account's rows in one list ([`merge`]): the accounts in their order.
-    fn rows(&self) -> Vec<(&str, &ChatRow)> {
-        merge(self.accounts.iter().flat_map(|account| {
-            let rows = self.lists.get(&account.key).map(Vec::as_slice);
-            rows.unwrap_or_default()
-                .iter()
-                .map(|row| (account.key.as_str(), row))
-        }))
-    }
-
-    /// The rows of the folder shown (every row in All).
-    fn shown_rows(&self) -> Vec<(&str, &ChatRow)> {
-        let rows = self.rows();
-        match self.current_folder() {
-            None => rows,
-            Some(folder) => rows
-                .into_iter()
-                .filter(|(account, row)| in_folder(folder, account, row.chat))
-                .collect(),
-        }
-    }
 
     /// The hidden chats open here (none while the phrase isn't in the search): the profile
     /// dialog offers Show in List for them (part 5).
@@ -1143,41 +874,6 @@ impl List {
         self.folder.and_then(|id| self.folder_by_id(id))
     }
 
-    /// The folders' chips: All, the user's folders in their order — each with its unread count
-    /// (All's is the launchpad icon's, beside it) — New Folder (+), and the shown folder's ⋯ after
-    /// them (at the end of a line, when the chips wrap, it would stand alone on the next).
-    fn chips(&self, rows: &[(&str, &ChatRow)]) -> Element {
-        let current = self.current_folder().map(|folder| folder.id);
-        let chip = |id: &str, name: &str, selected: bool, unread: u32| -> Element {
-            let mut chip = button(id, name);
-            if selected {
-                chip = chip.primary();
-            }
-            if unread > 0 {
-                chip = chip.badge(&count_text(unread));
-            }
-            chip.into()
-        };
-        let mut chips = vec![chip(FOLDER_ALL, &tr("All"), current.is_none(), 0)];
-        for folder in self.all_folders() {
-            let rows = rows
-                .iter()
-                .filter(|(account, row)| in_folder(folder, account, row.chat))
-                .map(|(_, row)| *row);
-            chips.push(chip(
-                &format!("{FOLDER}{}", folder.id),
-                &folder.name,
-                current == Some(folder.id),
-                unread(rows),
-            ));
-        }
-        chips.push(icon_button(FOLDER_NEW, "plus", &tr("New Folder")));
-        if current.is_some() {
-            chips.push(icon_button(FOLDER_MORE, "more", &tr("More")));
-        }
-        row("main-folders", chips)
-    }
-
     /// The name of a new folder, or of the folder renamed.
     fn ask_name(&mut self, naming: Naming) {
         let question = match &naming {
@@ -1207,21 +903,6 @@ impl List {
         }
     }
 
-    /// The shown folder's ⋯: Rename…, Delete Folder.
-    fn folder_more(&mut self) {
-        let Some(folder) = self.current_folder().map(|folder| folder.id) else {
-            return;
-        };
-        let id = picker::Picker::menu()
-            .items([
-                picker::item("rename", &tr("Rename…")).icon("pencil"),
-                picker::item("delete", &tr("Delete Folder")).icon("trash"),
-            ])
-            .under(MAIN, FOLDER_MORE)
-            .open();
-        self.folder_actions = Some((id, folder));
-    }
-
     /// Delete Folder: asked first; the chats stay in the list.
     fn confirm_delete(&mut self, folder: u64) {
         let Some(name) = self.folder_by_id(folder).map(|folder| folder.name.clone()) else {
@@ -1233,46 +914,6 @@ impl List {
             .cancel(&tr("Cancel"))
             .send();
         self.delete_asked = Some((id, folder));
-    }
-
-    /// The rows that the search lets through.
-    fn tree(&self, rows: &[(&str, &ChatRow)], kind: RowKind, loading: bool) -> Element {
-        let now = system::now();
-        let rows: Vec<TreeRow> = rows
-            .iter()
-            .filter(|(_, row)| self.filter.is_empty() || matches(&row.title, &self.filter))
-            .map(|(account, row)| tree_row(account, row, now, kind))
-            .collect();
-        // While the list loads, an empty place: no "nothing found" before anything was looked at.
-        let empty_text = (!loading).then(|| tr("No chats match the search."));
-        Element::raw(
-            CHATS,
-            ElementKind::Tree(TreeSpec {
-                rows,
-                empty_text,
-                cards: false,
-                two_line: true,
-            }),
-        )
-    }
-
-    /// The hidden chats, while open here: only they, marked.
-    fn hidden_tree(&self) -> Element {
-        let now = system::now();
-        let rows: Vec<TreeRow> = self
-            .hidden_rows()
-            .into_iter()
-            .map(|(account, row)| tree_row(account, row, now, RowKind::Hidden))
-            .collect();
-        Element::raw(
-            CHATS,
-            ElementKind::Tree(TreeSpec {
-                rows,
-                empty_text: Some(tr("No hidden chats.")),
-                cards: false,
-                two_line: true,
-            }),
-        )
     }
 
     /// The row is a hidden chat's (the hidden chats are open here).
@@ -1413,11 +1054,11 @@ impl List {
             ))
             .tone(Tone::Dim)],
         ));
-        let view = column("hidden-root", children).into_view();
+        let view = column("hidden-root", children).into_styled_view();
         if self.hidden.settings_view.as_ref() == Some(&view) {
             return;
         }
-        ui::set_view(HIDDEN, &view);
+        ui::set_styled_view(HIDDEN, &view.0, &view.1);
         self.hidden.settings_view = Some(view);
     }
 
@@ -1426,14 +1067,12 @@ impl List {
         let Some(dialog) = &self.hidden.dialog else {
             return;
         };
+        let about = trf(
+            "Type the phrase of hidden chats to hide {0}.",
+            &[&dialog.title],
+        );
         let mut children = vec![
-            text(
-                "hide-about",
-                [span(&trf(
-                    "Type the phrase of hidden chats to hide {0}.",
-                    &[&dialog.title],
-                ))],
-            ),
+            label("hide-about", &about),
             password_field(DIALOG_PHRASE, &dialog.phrase, Some(&tr("Phrase"))),
         ];
         if dialog.wrong {
@@ -1442,11 +1081,13 @@ impl List {
                 [span(&tr("Wrong phrase.")).tone(Tone::Error)],
             ));
         }
-        children.push(row(
+        children.push(footer(
             "hide-buttons",
             [
                 spacer("hide-gap"),
-                button(DIALOG_CANCEL, &tr("Cancel")).into(),
+                button(DIALOG_CANCEL, &tr("Cancel"))
+                    .look(Look::Quiet)
+                    .into(),
                 button(DIALOG_HIDE, &tr("Hide"))
                     .primary()
                     .busy(dialog.busy)
@@ -1454,11 +1095,11 @@ impl List {
                     .into(),
             ],
         ));
-        let view = column("hide-root", children).into_view();
+        let view = column("hide-root", children).into_styled_view();
         if self.hidden.dialog_view.as_ref() == Some(&view) {
             return;
         }
-        ui::set_view(HIDE, &view);
+        ui::set_styled_view(HIDE, &view.0, &view.1);
         self.hidden.dialog_view = Some(view);
     }
 
@@ -1508,17 +1149,6 @@ fn ask(request: Request) {
     let _ = service::send_json(&request);
 }
 
-/// The Add Chat button in the middle of an empty list (or folder).
-fn add_first_chat() -> Element {
-    row(
-        "main-no-chats-buttons",
-        [button(ADD_FIRST_CHAT, &tr("Add Chat"))
-            .icon("plus")
-            .primary()
-            .into()],
-    )
-}
-
 /// The rows of several accounts in one list: the pinned ones first — each account's in
 /// Telegram's order, the accounts in theirs — then the rest by their last message, newest first
 /// (a chat without messages last).
@@ -1566,17 +1196,11 @@ fn new_folder_id(taken: impl Fn(u64) -> bool) -> u64 {
     }
 }
 
-/// A popup's items: the Add Chat popup's, or the Forward picker's.
+/// The Forward picker's items.
 fn items_of(popup: &Popup, lists: &HashMap<String, Vec<ChatRow>>) -> Vec<picker::Item> {
-    match (&popup.forward, popup.searches.first()) {
-        (Some(_), Some(search)) => forward_items(
-            &search.account,
-            lists.get(&search.account).map_or(&[][..], Vec::as_slice),
-            &search.chats,
-            &popup.query,
-        ),
-        _ => popup_items(&popup.searches),
-    }
+    let search = &popup.search;
+    let rows = lists.get(&search.account).map_or(&[][..], Vec::as_slice);
+    forward_items(&search.account, rows, &search.chats, &popup.query)
 }
 
 /// The Forward picker's items (part 5): Saved Messages, the list's chats that have the query,
@@ -1616,23 +1240,6 @@ fn forward_items(
     items
 }
 
-/// The Add Chat popup's items: each account's chats in turn, under its first name when there
-/// are several.
-fn popup_items(searches: &[Searched]) -> Vec<picker::Item> {
-    searches
-        .iter()
-        .flat_map(|search| {
-            search.chats.iter().map(|chat| {
-                let item = item(&search.account, chat);
-                match &search.group {
-                    Some(group) => item.group(group),
-                    None => item,
-                }
-            })
-        })
-        .collect()
-}
-
 /// The window of a chat's tab: `chat/<account>:<chat>`.
 fn tab_window(key: &ChatKey) -> String {
     format!("{CHAT}/{}", key.tab())
@@ -1654,115 +1261,10 @@ fn matches(title: &str, filter: &str) -> bool {
         .contains(filter.trim().to_lowercase().as_str())
 }
 
-/// A chat's row: the picture, the title with its marks and the time; the last message (or the
-/// draft) with the unread count; the actions of its `kind` — a hidden chat's is marked, and
-/// offers Unhide.
-fn tree_row(account: &str, chat: &ChatRow, now: i64, kind: RowKind) -> TreeRow {
-    let hidden = kind == RowKind::Hidden;
-    let mut subtitle: Vec<Span> = Vec::new();
-    match &chat.draft {
-        Some(draft) => {
-            subtitle.push(span(&format!("{} ", tr("Draft:"))).tone(Tone::Error));
-            subtitle.push(span(draft));
-        }
-        None => {
-            match chat.delivery {
-                Some(Delivery::Sent) => subtitle.push(span("✓ ").tone(Tone::Dim)),
-                Some(Delivery::Read) => subtitle.push(span("✓✓ ").tone(Tone::Accent)),
-                Some(Delivery::Failed) => subtitle.push(span("! ").tone(Tone::Error)),
-                Some(Delivery::Sending) | None => {}
-            }
-            subtitle.push(span(chat.last.as_deref().unwrap_or_default()));
-        }
-    }
-    // A mention is Flux's own "@" mark before the count.
-    let badge = match (chat.unread, chat.mentions) {
-        (0, 0) => None,
-        (unread, _) => Some(count_text(unread.max(1))),
-    };
-    let mut label_icons = Vec::new();
-    if hidden {
-        label_icons.push("icons/hidden.svg".to_string());
-    }
-    if chat.pinned {
-        label_icons.push("icons/pin.svg".to_string());
-    }
-    if chat.muted {
-        label_icons.push("icons/muted.svg".to_string());
-    }
-    // Available to agents: Flux draws `agents` in the accent color.
-    if chat.claude && !hidden {
-        label_icons.push("agents".to_string());
-    }
-    TreeRow {
-        key: ChatKey::new(account, chat.chat).tab(),
-        parent: None,
-        icon: None,
-        label: vec![span(&chat.title)],
-        detail: when(chat.date, now, system::utc_offset).map(|when| when.text()),
-        badge,
-        expanded: false,
-        subtitle: Some(subtitle),
-        tags: Vec::new(),
-        actions: row_actions(kind),
-        avatar: Some(chat.avatar.clone()),
-        badge_tone: Some(if chat.muted {
-            Tone::Muted
-        } else {
-            Tone::Accent
-        }),
-        label_icons,
-        mention: chat.mentions > 0,
-    }
-}
-
-/// A row's actions: ⋯ (its menu: read, mute, Add to Folder…), Hide, and Remove from FluxGram —
-/// in a folder, Remove from Folder in its place (taking a chat out of the folder shown is what its
-/// last button does there; and Flux keeps every action's place on a row, so a fourth would leave
-/// the title no room); a hidden chat's — ⋯, Unhide, Remove (the folders are plaintext: a hidden
-/// chat never goes into one).
-fn row_actions(kind: RowKind) -> Vec<RowAction> {
-    let action = |id: &str, icon: &str, tooltip: &str| RowAction {
-        id: id.to_string(),
-        label: None,
-        icon: Some(icon.to_string()),
-        tooltip: Some(tr(tooltip)),
-        primary: false,
-    };
-    // ⋯ first (part 5): read, mute, the folders.
-    let mut actions = vec![action("more", "more", "More")];
-    match kind {
-        RowKind::Hidden => actions.push(action("unhide", "icons/eye.svg", "Unhide Chat")),
-        RowKind::Listed | RowKind::InFolder => {
-            actions.push(action("hide", "icons/hidden.svg", "Hide Chat"));
-        }
-    }
-    actions.push(if kind == RowKind::InFolder {
-        action("unfolder", "icons/folder-minus.svg", "Remove from Folder")
-    } else {
-        action("remove", "close", "Remove from FluxGram")
-    });
-    actions
-}
-
 /// A picker under a chat's row: the list's row by its key (under the list while the row isn't
 /// drawn).
 fn row_anchor(key: &ChatKey) -> String {
     format!("{CHATS}/{}", key.tab())
-}
-
-/// A popup's item, named by the chat's tab key: the picture, the title, "@anna" or "5 members",
-/// and "Added" for a chat in the list already.
-fn item(account: &str, chat: &FoundChat) -> picker::Item {
-    let key = ChatKey::new(account, chat.chat).tab();
-    let mut item = picker::item(&key, &chat.title).avatar(chat.avatar.clone());
-    if let Some(detail) = &chat.detail {
-        item = item.detail(detail);
-    }
-    if chat.added {
-        item = item.badge(&tr("Added"));
-    }
-    item
 }
 
 /// When a row's last message was, as the list says it.

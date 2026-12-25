@@ -79,16 +79,19 @@
 //! a text at once, `find-older` / `find-newer` / `find-close` are the bar's buttons, `more` the
 //! menu and `menu/<item>` its items (`menu/hide`).
 
+mod draw;
+
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use flux_plugin_api::UiEvent;
 use flux_plugin_api::agents::AgentInfo;
 use flux_plugin_api::conversation::{
-    self as conv, Change, Composed, Message, MessageQuote, PanelTab, Part, VideoKind,
+    self as conv, Change, Composed, Message, MessageQuote, Part, VideoKind,
 };
 use flux_plugin_api::dialog::{Ask, Form, Values};
-use flux_plugin_api::host::ui::{self, ButtonSpec, ElementKind, View};
+use flux_plugin_api::host::ui::{self, Style, View};
+use flux_plugin_api::tools::ConfirmChoice;
 use flux_plugin_api::view::*;
 use flux_plugin_api::{notify, picker, service, system, timers, tr, trf};
 
@@ -97,12 +100,12 @@ use crate::asr::{AsrAsk, AsrNote, TRANSCRIBE_ACTION, TranscriptOverlay};
 use crate::claude::{Card, ClaudeAsk};
 use crate::convert::{
     ABOUT_AD, COPY_LINK, DELETE, DELETE_FOR_ME, EDIT, FAVE_STICKER, FORWARD, PIN, REPLY,
-    REPLY_CLAUDE, REPORT_AD, RETRACT_VOTE, SAVE_GIF, STOP_POLL, UNFAVE_STICKER, UNPIN, highlighted,
-    search_words,
+    REPLY_CLAUDE, REPORT_AD, RESEND, RETRACT_VOTE, SAVE_GIF, STOP_POLL, UNFAVE_STICKER, UNPIN,
+    highlighted, search_words,
 };
 use crate::feed::{SearchAsk, SearchTold};
 use crate::links::{LinkAsk, LinkTold, Shown, Target, Web};
-use crate::model::{AccountView, ChatHeader, ChatKey, Request, Words, account_labels, initials};
+use crate::model::{AccountView, ChatHeader, ChatKey, Request, Words, account_labels};
 use crate::panel::PanelAsk;
 
 /// The window of the chats' tabs (`tabs = true`).
@@ -158,6 +161,8 @@ pub enum TabGo {
     OpenAgentsSettings,
     /// Open the encrypted Agent Memory dialog for this chat (experimental, 0.5.0).
     Memory(ChatKey),
+    /// What the user chose on an agent's card over the field: the tool's call.
+    Card(u64, ConfirmChoice),
 }
 
 /// Messages to forward (part 5): from a chat, in the feed's order, with the bar's quote over the
@@ -205,7 +210,7 @@ struct Tab {
     /// too.
     reply: Option<String>,
     /// The view set last: an unchanged one isn't set again.
-    view: Option<View>,
+    view: Option<(View, Vec<Style>)>,
     /// The chat's advertisement (part 5): what its clicks and About the Ad need.
     ad: Option<AdInfo>,
     /// Transcript overlay states sent by the service for voice / round video messages (0.6.0).
@@ -321,6 +326,14 @@ pub struct Tabs {
     requests: u64,
     /// Current default coding agent (API 0.7): button labels & icons.
     default_agent: Option<AgentInfo>,
+    /// The agents to reply with on show: the picker, the chat, the field's text; the one chosen,
+    /// until the service has the session's attachment ready.
+    agents_picker: Option<(u64, ChatKey, String)>,
+    reply_agent: Option<String>,
+    /// Agents' messages waiting for the user's word: the tool's call, its card.
+    cards: HashMap<ChatKey, (u64, Card)>,
+    /// The accounts without a connection.
+    offline: HashSet<String>,
     /// Whether local Russian voice/video-note transcription is enabled in Settings (0.6.0).
     asr_enabled: bool,
 }
@@ -353,6 +366,10 @@ impl Tabs {
             claude_drafts: HashMap::new(),
             requests: 0,
             default_agent: None,
+            agents_picker: None,
+            reply_agent: None,
+            cards: HashMap::new(),
+            offline: HashSet::new(),
             asr_enabled: false,
         }
     }
@@ -511,6 +528,10 @@ impl Tabs {
         self.menu.as_ref().is_some_and(|(id, _)| *id == picker)
             || self.mute_menu.as_ref().is_some_and(|(id, _)| *id == picker)
             || self
+                .agents_picker
+                .as_ref()
+                .is_some_and(|(id, _, _)| *id == picker)
+            || self
                 .report_picker
                 .as_ref()
                 .is_some_and(|(id, _, _)| *id == picker)
@@ -529,6 +550,12 @@ impl Tabs {
                     message,
                     option,
                 }));
+            }
+            return;
+        }
+        if let Some((_, key, draft)) = self.agents_picker.take_if(|(id, _, _)| *id == picker) {
+            if choice.is_some() {
+                self.reply_with_claude(&key, None, Some(draft), choice);
             }
             return;
         }
@@ -1068,6 +1095,9 @@ impl Tabs {
             self.open(&key, None);
             return;
         }
+        if matches!(event, UiEvent::Clicked) && self.card_pressed(&key, element).is_some() {
+            return;
+        }
         let Some(tab) = self.tabs.get(&key).filter(|tab| !tab.gone) else {
             return;
         };
@@ -1258,7 +1288,7 @@ impl Tabs {
             }
             // Reply with Claude (part 6): the field's text goes along; it stays in the field.
             (FEED, UiEvent::ComposerAction((action, composed))) if action == REPLY_CLAUDE => {
-                self.reply_with_claude(&key, None, Some(composed.text))
+                self.agents_menu(&key, composed.text)
             }
             (FEED, UiEvent::LinkClicked((message, link))) => self.link(&key, &message, &link),
             // A scenario's menu items (`menu/hide`) and message actions: `reply/<id>`,
@@ -1373,7 +1403,11 @@ impl Tabs {
                 conv::update(&tab.window, FEED, vec![conv::reply_to(Some(quote))]);
                 self.set_reply(key, Some(message.to_string()));
             }
-            REPLY_CLAUDE => self.reply_with_claude(key, Some(message.to_string()), None),
+            REPLY_CLAUDE => self.reply_with_claude(key, Some(message.to_string()), None, None),
+            RESEND => ask(&Request::ResendMessage {
+                key: key.clone(),
+                message: message.to_string(),
+            }),
             EDIT => {
                 // As Markdown: saving parses it back, so the bold and the links stay.
                 let text = crate::convert::markdown(found);
@@ -1742,11 +1776,18 @@ impl Tabs {
 
     /// Reply with {agent}: if no agent is enabled, opens Settings → Agents; otherwise turns the
     /// chat on for agents and asks the service to build the session attachment.
-    fn reply_with_claude(&mut self, key: &ChatKey, message: Option<String>, draft: Option<String>) {
+    fn reply_with_claude(
+        &mut self,
+        key: &ChatKey,
+        message: Option<String>,
+        draft: Option<String>,
+        agent: Option<String>,
+    ) {
         if self.default_agent.is_none() {
             self.go.push(TabGo::OpenAgentsSettings);
             return;
         }
+        self.reply_agent = agent;
         self.claude
             .entry(key.account.clone())
             .or_default()
@@ -1756,6 +1797,11 @@ impl Tabs {
             message,
             draft,
         }));
+    }
+
+    /// The agent chosen for the session being opened; none — the default one.
+    pub fn take_reply_agent(&mut self) -> Option<String> {
+        self.reply_agent.take()
     }
 
     /// Edit on Claude's card (part 6, `send_message`): the chat's tab here, its field with the
@@ -2096,77 +2142,6 @@ impl Tabs {
         }
     }
 
-    /// ⋯: the chat's menu under the button.
-    fn open_menu(&mut self, key: &ChatKey) {
-        let Some(tab) = self.tabs.get(key) else {
-            return;
-        };
-        let muted = tab.header.as_ref().is_some_and(|header| header.muted);
-        let mute = if muted {
-            picker::item("unmute", &tr("Unmute")).icon("bell")
-        } else {
-            picker::item("mute", &tr("Mute")).icon("icons/muted.svg")
-        };
-        let hide = if tab.hidden {
-            picker::item("unhide", &tr("Unhide Chat")).icon("icons/eye.svg")
-        } else {
-            picker::item("hide", &tr("Hide Chat")).icon("icons/hidden.svg")
-        };
-        let read = if tab.header.as_ref().is_some_and(|header| header.unread) {
-            picker::item("read", &tr("Mark as Read")).icon("check")
-        } else {
-            picker::item("unread", &tr("Mark as Unread")).icon("icons/unread.svg")
-        };
-        // A chat a link opened that isn't in the list (part 5): Add to FluxGram.
-        let listed = tab.hidden
-            || self
-                .listed
-                .get(&key.account)
-                .is_none_or(|chats| chats.contains(&key.chat));
-        let mut items = vec![
-            picker::item("search", &tr("Search")).icon("search"),
-            picker::item("profile", &tr("Profile")).icon("info"),
-            picker::item("media", &tr("Media")).icon("icons/gallery.svg"),
-            read,
-            mute,
-        ];
-        // Available to agents: a chat of the list, never a hidden one; ✓ while it is on.
-        if for_claude(tab.hidden, self.listed.get(&key.account), key.chat) {
-            let icon = if self.claude_on(key) {
-                "check"
-            } else {
-                "agents"
-            };
-            items.push(picker::item("claude", &tr("Available to agents")).icon(icon));
-        }
-        // Encrypted agent memory (experimental, 0.5.0): shown when enabled in Settings → FluxGram.
-        if crate::memory::enabled() {
-            items.push(picker::item("memory", &tr("Agent Memory…")).icon("agents"));
-        }
-        // The folders are plaintext: a hidden chat never goes into one.
-        if !tab.hidden {
-            items.push(picker::item("folder", &tr("Add to Folder…")).icon("folder-plus"));
-        }
-        // A bot (part 5): Stop Bot, or Restart Bot once stopped.
-        match tab.header.as_ref().filter(|header| header.bot) {
-            Some(header) if header.blocked => {
-                items.push(picker::item("restart-bot", &tr("Restart Bot")).icon("update"))
-            }
-            Some(_) => items.push(picker::item("stop-bot", &tr("Stop Bot")).icon("close")),
-            None => {}
-        }
-        items.push(hide);
-        items.push(match listed {
-            true => picker::item("remove", &tr("Remove from FluxGram")).icon("close"),
-            false => picker::item("add", &tr("Add to FluxGram")).icon("plus"),
-        });
-        let id = picker::Picker::menu()
-            .items(items)
-            .under(&tab.window, MORE)
-            .open();
-        self.menu = Some((id, key.clone()));
-    }
-
     /// The service started again: it knows no open chats — they are asked for again.
     pub fn service_started(&mut self) {
         for (key, tab) in &self.tabs {
@@ -2193,6 +2168,7 @@ impl Tabs {
             HashMap::new()
         };
         let renamed = names != self.names;
+        let reconnected = self.sync_connections(accounts);
         self.names = names;
         let mut changed = Vec::new();
         for (key, tab) in self.tabs.iter_mut() {
@@ -2208,6 +2184,10 @@ impl Tabs {
             }
         }
         self.accounts = Some(keys);
+        if reconnected {
+            let open: Vec<ChatKey> = self.tabs.keys().cloned().collect();
+            open.iter().for_each(|key| self.render(key));
+        }
         for key in changed {
             self.render(&key);
             let back = self.tabs.get(&key).is_some_and(|tab| !tab.gone);
@@ -2215,188 +2195,6 @@ impl Tabs {
                 ask(&Request::OpenChat { key });
             }
         }
-    }
-
-    /// The tab's view: the header over the conversation (its field when the user may write).
-    fn render(&mut self, key: &ChatKey) {
-        let Some(tab) = self.tabs.get_mut(key) else {
-            return;
-        };
-        let header = tab.header.as_ref();
-        let title = header.map_or(tab.title.as_str(), |header| header.title.as_str());
-        let avatar_spec = header.map_or_else(
-            || AvatarSpec::initials(&initials(title), 0),
-            |header| header.avatar.clone(),
-        );
-        let status = match header {
-            Some(header) if header.typing.is_some() => {
-                Some(span(header.typing.as_deref().unwrap_or_default()).tone(Tone::Accent))
-            }
-            Some(header) if !header.status.is_empty() => {
-                let tone = if header.online {
-                    Tone::Accent
-                } else {
-                    Tone::Dim
-                };
-                Some(span(&header.status).tone(tone))
-            }
-            _ => None,
-        };
-        // With two accounts or more: whose chat it is, after the line.
-        let account = self.names.get(&key.account).map(|name| {
-            let name = match status {
-                Some(_) => format!(" · {name}"),
-                None => name.clone(),
-            };
-            span(&name).tone(Tone::Dim)
-        });
-        // A click on the header opens the chat's profile (`TabGo::Profile`); 🔍 and ⋯ beside it.
-        let top: Element = flux_plugin_api::view::header(HEADER, title)
-            .avatar(avatar_spec)
-            .subtitle(status.into_iter().chain(account))
-            .into();
-        let mut children = if tab.gone {
-            vec![top]
-        } else {
-            vec![row(
-                "top",
-                [
-                    top,
-                    spacer("top-gap"),
-                    icon_button(FIND, "search", &tr("Search")),
-                    icon_button(MORE, "more", &tr("More")),
-                ],
-            )]
-        };
-        if let Some(find) = tab.find.as_ref().filter(|_| !tab.gone) {
-            let older = find
-                .current
-                .is_none_or(|index| index + 1 < find.found.len() || find.next != 0);
-            let newer = find.current.is_some_and(|index| index > 0);
-            children.push(row(
-                "find-bar",
-                [
-                    text_field(FIND_FIELD, &find.text, Some(&tr("Search in chat"))),
-                    text(FIND_COUNT, [span(&find.count()).tone(Tone::Dim)]),
-                    step_button(
-                        FIND_OLDER,
-                        "arrow-up",
-                        &tr("Older"),
-                        !find.found.is_empty() && older,
-                    ),
-                    step_button(FIND_NEWER, "arrow-down", &tr("Newer"), newer),
-                    icon_button(FIND_CLOSE, "close", &tr("Close the search")),
-                ],
-            ));
-        }
-        if tab.gone {
-            children.push(text(
-                "gone",
-                [span(&tr("Signed out of this account.")).tone(Tone::Dim)],
-            ));
-        } else {
-            // A group or a channel the user isn't in (opened by a link, part 5): Join in place of
-            // the field.
-            let outside = header.filter(|header| !header.joined);
-            let can_send = header.is_some_and(|header| header.can_send) && outside.is_none();
-            let saved = header.is_some_and(|header| header.saved);
-            // Reply with {agent} (or "Connect an agent…" when none is enabled).
-            let (reply_label, reply_icon) = match &self.default_agent {
-                Some(agent) => (trf("Reply with {0}", &[&agent.name]), agent.icon.as_str()),
-                None => (tr("Connect an agent…"), "agents"),
-            };
-            let claude = for_claude(tab.hidden, self.listed.get(&key.account), key.chat);
-            let mut spec = conv::spec()
-                .empty_text(&tr("No messages here yet"))
-                .message_action(REPLY, &tr("Reply"), Some("arrow-left"));
-            // Its icon on the hover bar after Reply's; every message offers it but the chat's
-            // own lines.
-            if claude {
-                spec = spec.message_action(REPLY_CLAUDE, &reply_label, Some(reply_icon));
-            }
-            spec = spec
-                .message_action(EDIT, &tr("Edit"), Some("pencil"))
-                .message_action(DELETE, &tr("Delete"), Some("trash"))
-                .message_action(DELETE_FOR_ME, &tr("Delete"), Some("trash"))
-                // Part 5: in the menu only — the hover bar keeps its three.
-                .message_action(PIN, &tr("Pin"), None)
-                .message_action(UNPIN, &tr("Unpin"), None)
-                .message_action(COPY_LINK, &tr("Copy Link"), None)
-                .message_action(FORWARD, &tr("Forward"), None)
-                .message_action(FAVE_STICKER, &tr("Add to Favorites"), None)
-                .message_action(UNFAVE_STICKER, &tr("Remove from Favorites"), None)
-                .message_action(SAVE_GIF, &tr("Save GIF"), None)
-                // A poll's (part 5).
-                .message_action(RETRACT_VOTE, &tr("Retract Vote"), None)
-                .message_action(STOP_POLL, &tr("Stop Poll"), None)
-                // An advertisement's (part 5).
-                .message_action(ABOUT_AD, &tr("About the Ad"), None)
-                .message_action(REPORT_AD, &tr("Report"), None)
-                // Selecting messages (part 5): the menu's Select, the bar's actions.
-                .selection_action(FORWARD, &tr("Forward"), true)
-                .selection_action(DELETE_SELECTED, &tr("Delete"), false)
-                // Every link comes here: Telegram's open in FluxGram, the web's are asked first
-                // as the settings say (part 5, `links.rs`).
-                .own_links()
-                // The reactions the user may put here (part 5): ☺ and the chips.
-                .reactions(
-                    header
-                        .map(|header| header.reactions.clone())
-                        .unwrap_or_default(),
-                );
-            if can_send {
-                // Formatting wraps the selection in Telegram's Markdown (shown as it is typed);
-                // sending parses it. The panel: Flux's emoji, the account's stickers and GIFs.
-                // "@" suggests the members, "/" the bots' commands; Send's menu sends without
-                // sound, but in Saved Messages (part 5).
-                let mut composer = conv::composer(&tr("Message…"))
-                    .attachments()
-                    .formatting()
-                    .panel([PanelTab::Emoji, PanelTab::Stickers, PanelTab::Gifs])
-                    .triggers(["@", "/"]);
-                if !saved {
-                    composer = composer.send_option(SILENT, &tr("Send Without Sound"));
-                }
-                // A bot's menu of commands (part 5).
-                if header.is_some_and(|header| !header.commands.is_empty()) {
-                    composer = composer.action(BOT_MENU, &tr("Menu"), Some("slash"));
-                }
-                if claude {
-                    composer = composer.action(REPLY_CLAUDE, &reply_label, Some(reply_icon));
-                }
-                spec = spec.composer(composer);
-            }
-            // A bot (part 5): stopped — Unblock; no messages yet — Start, in place of the field.
-            match header.filter(|header| header.bot) {
-                Some(header) if header.blocked => {
-                    spec = spec.field_button(UNBLOCK_BOT, &tr("Unblock"))
-                }
-                Some(header) if header.empty => spec = spec.field_button(START_BOT, &tr("Start")),
-                _ => {}
-            }
-            // A channel the user can't post in (part 5): Join, or Mute / Unmute, in place of the
-            // field.
-            let channel = header.filter(|header| (header.channel || !header.joined) && !can_send);
-            if let Some(header) = channel {
-                spec = match (header.joined, header.muted) {
-                    (false, _) => spec.field_button(JOIN, &tr("Join")),
-                    (true, false) => spec.field_button(MUTE_CHANNEL, &tr("Mute")),
-                    (true, true) => spec.field_button(UNMUTE_CHANNEL, &tr("Unmute")),
-                };
-            }
-            // In place of the field where the user can't write — not before the header comes:
-            // the chat may well take messages.
-            if header.is_some() && !can_send && channel.is_none() {
-                spec = spec.field_note(&tr("You can't write in this chat"));
-            }
-            children.push(conversation(FEED, spec));
-        }
-        let view = column("root", children).into_view();
-        if tab.view.as_ref() == Some(&view) {
-            return;
-        }
-        ui::set_view(&tab.window, &view);
-        tab.view = Some(view);
     }
 }
 
@@ -2425,22 +2223,6 @@ pub fn mute_choices() -> [(i64, &'static str); 4] {
         (2 * 86_400, "For 2 Days"),
         (crate::profile::FOREVER, "Forever"),
     ]
-}
-
-/// An icon button of the search bar, grayed out when there is no match that way.
-fn step_button(id: &str, icon: &str, tooltip: &str, enabled: bool) -> Element {
-    Element::raw(
-        id,
-        ElementKind::Button(ButtonSpec {
-            label: None,
-            icon: Some(icon.to_string()),
-            tooltip: Some(tooltip.to_string()),
-            primary: false,
-            enabled,
-            busy: false,
-            badge: None,
-        }),
-    )
 }
 
 /// The selected messages Telegram lets forward, in their order, and how many it doesn't (part
