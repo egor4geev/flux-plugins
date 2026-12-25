@@ -38,9 +38,9 @@ use crate::automations::{Approvals, Bindings, Reach};
 use crate::convert::MediaOptions;
 use crate::model::ChatKey;
 use crate::model::{
-    AccountView, Auth, KEPT, Lines, Me, Next, Note, Parameters, Problem, Request, Screen, SignIn,
-    Snapshot, Words, code_log, full_name, looks_like_phone, mask_phone, next_step, parse_auth,
-    parse_user, problem, restart_delay, russian_form, screen, unix_now,
+    AccountView, Auth, Connection, KEPT, Lines, Me, Next, Note, Parameters, Problem, Request,
+    Screen, SignIn, Snapshot, Words, code_log, full_name, looks_like_phone, mask_phone, next_step,
+    parse_auth, parse_user, problem, restart_delay, russian_form, screen, unix_now,
 };
 use crate::store::Store;
 use crate::{chats, config, feed, panel, profile};
@@ -139,6 +139,8 @@ struct Live {
     photo_file: Option<i64>,
     /// Sign Out was confirmed: `logOut` is on its way.
     signing_out: bool,
+    /// TDLib waits for the network.
+    offline: bool,
 }
 
 /// The sign-in in progress: a client of its own until it is an account.
@@ -342,6 +344,8 @@ pub struct Service {
     started: Option<Instant>,
     /// Exits of the helper in a row.
     failures: u32,
+    /// The helper ended [`WARN_AFTER`] times in a row and no connection has come since.
+    losing: bool,
     restart: Option<u64>,
     warned: bool,
     /// The plugin is stopping: the helper's exit is expected.
@@ -349,6 +353,8 @@ pub struct Service {
     accounts: Vec<Account>,
     live: HashMap<String, Live>,
     pending: Option<Pending>,
+    /// The agents' messages waiting for the user's word, as the windows have them.
+    cards_told: Vec<(u64, crate::claude::Card)>,
     /// Add Account without an app key: the dialog says so.
     not_set_up: bool,
     /// Clients being closed whose folders go once they are (cancelled sign-ins, duplicates,
@@ -395,12 +401,14 @@ impl Service {
             lines: Lines::default(),
             started: None,
             failures: 0,
+            losing: false,
             restart: None,
             warned: false,
             stopping: false,
             accounts: Vec::new(),
             live: HashMap::new(),
             pending: None,
+            cards_told: Vec::new(),
             not_set_up: false,
             discarded: HashSet::new(),
             sent: None,
@@ -501,6 +509,7 @@ impl Service {
             Event::ToolCancelled(call) => {
                 self.tools.cancel(call);
                 self.cancel_media_tool(call);
+                self.tell_cards();
             }
             Event::ToolConfirmed((call, choice)) => {
                 self.tool_confirmed(call, choice);
@@ -557,6 +566,10 @@ impl Service {
         self.touch_window(window);
         self.asr.refresh_status();
         let _ = service::send_json_to(window, &Note::State(self.snapshot()));
+        if !self.cards_told.is_empty() {
+            let cards = self.cards_told.clone();
+            let _ = service::send_json_to(window, &Note::Cards { cards });
+        }
         let mut cx = Cx {
             td: &mut self.td,
             stores: &mut self.stores,
@@ -587,6 +600,17 @@ impl Service {
         self.profiles.flush(&mut cx);
         self.panels.flush(&mut cx, &mut self.feed);
         self.sync_filters();
+        self.tell_cards();
+    }
+
+    /// The agents' messages waiting for the user's word: to the windows, when they changed.
+    fn tell_cards(&mut self) {
+        let cards = self.tools.waiting_cards();
+        if self.cards_told != cards {
+            self.cards_told = cards;
+            let cards = self.cards_told.clone();
+            let _ = service::broadcast_json(&Note::Cards { cards });
+        }
     }
 
     /// `fluxgram.chats` of each account whose chats in a list or open changed: the helper passes
@@ -748,7 +772,8 @@ impl Service {
         }
         self.started = None;
         self.failures += 1;
-        if self.failures >= WARN_AFTER && !self.warned {
+        self.losing = self.failures >= WARN_AFTER;
+        if self.losing && !self.warned {
             self.warned = true;
             notify::warning(
                 &tr("FluxGram keeps losing its connection"),
@@ -818,10 +843,16 @@ impl Service {
                 }
                 self.auth(&client, parse_auth(state, unix_now()));
             }
-            "updateConnectionState" => log::info(&format!(
-                "{client}: {}",
-                value["state"]["@type"].as_str().unwrap_or("?")
-            )),
+            "updateConnectionState" => {
+                let state = value["state"]["@type"].as_str().unwrap_or("?");
+                log::info(&format!("{client}: {state}"));
+                if let Some(live) = self.live.get_mut(&client) {
+                    live.offline = state == "connectionStateWaitingForNetwork";
+                }
+                if state == "connectionStateReady" {
+                    self.losing = false;
+                }
+            }
             "updateUser" => {
                 if let Some(me) = parse_user(&value["user"]) {
                     self.user(&client, me, false);
@@ -1709,6 +1740,13 @@ impl Service {
                 }
                 // Send on a card: the feed sends it as the field does, if Claude may still write.
                 crate::claude::ClaudeAsk::Confirm { call } => self.execute_confirmed_tool(call),
+                crate::claude::ClaudeAsk::Decline { call, edit } => {
+                    let choice = match edit {
+                        true => ConfirmChoice::Edit,
+                        false => ConfirmChoice::Rejected,
+                    };
+                    self.tool_confirmed(call, choice);
+                }
                 // Reply with Claude: the chat on (its mark shows it), the session's attachment
                 // back to the window.
                 crate::claude::ClaudeAsk::Reply {
@@ -1788,6 +1826,7 @@ impl Service {
             | Request::Suggest { .. }
             | Request::Edit { .. }
             | Request::Delete { .. }
+            | Request::ResendMessage { .. }
             | Request::DeleteMany { .. }
             | Request::Forward { .. }
             | Request::Download { .. }
@@ -2970,6 +3009,11 @@ impl Service {
                     .live
                     .get(&account.key)
                     .is_some_and(|live| live.signing_out),
+                connection: match self.live.get(&account.key) {
+                    _ if self.losing => Connection::Losing,
+                    Some(live) if live.offline => Connection::Waiting,
+                    _ => Connection::Ready,
+                },
             })
             .collect();
         let sign_in = if self.not_set_up {

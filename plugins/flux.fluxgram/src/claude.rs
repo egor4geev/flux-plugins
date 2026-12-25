@@ -83,6 +83,8 @@ pub enum ClaudeAsk {
     Cancel { call: u64 },
     /// Send on a `send_message` card: the service sends the message.
     Confirm { call: u64 },
+    /// Edit (`edit`) or Don't Send on a card the chat's window shows of the service's own call.
+    Decline { call: u64, edit: bool },
     /// Reply with Claude: the chat on for Claude, and the new session's attachment to the window
     /// ([`Note::Session`]) — of a message (its id), or of the field (its unfinished text).
     Reply {
@@ -430,6 +432,9 @@ pub struct Sending {
     pub reply_to: Option<i64>,
     /// The message pending once TDLib took it: `updateMessageSendSucceeded` names it.
     pub pending: Option<i64>,
+    /// The card is shown and the user hasn't chosen yet: the chat shows it too, and Send works
+    /// once wherever it is pressed.
+    pub waiting: bool,
 }
 
 /// A reaction an agent proposes (`add_reaction`) or takes back (`remove_reaction`, its own only):
@@ -1667,6 +1672,7 @@ impl Tools {
                         card,
                         reply_to: args.reply_to,
                         pending: None,
+                        waiting: args.reply_to.is_none(),
                     };
                     self.calls.insert(call, keep(Job::Send(sending)));
                 }
@@ -2016,6 +2022,7 @@ impl Tools {
                 sending.card.reply = Some(quoted(store, value, &words));
                 let window = entry.window;
                 let card = sending.card.clone();
+                sending.waiting = true;
                 if !show_card(window, ask.call, &card) {
                     self.calls.remove(&ask.call);
                 }
@@ -2077,6 +2084,9 @@ impl Tools {
         };
         match &mut entry.job {
             Job::Send(sending) => {
+                if !std::mem::take(&mut sending.waiting) {
+                    return None;
+                }
                 if !access.allows(&target(&sending.card.chat, &sending.card.handle)) {
                     let window = entry.window;
                     self.calls.remove(&call);
@@ -2129,6 +2139,25 @@ impl Tools {
             }
             _ => None,
         }
+    }
+
+    /// The `send_message` cards waiting for the user's word, by call: the chats' windows show them
+    /// over the field. A hidden chat's card is named nowhere but in the agent's chat, and one a
+    /// window routed is already the window's.
+    pub fn waiting_cards(&self) -> Vec<(u64, Card)> {
+        let mut cards: Vec<_> = self
+            .calls
+            .iter()
+            .filter(|(_, call)| call.window.is_none())
+            .filter_map(|(id, call)| match &call.job {
+                Job::Send(sending) if sending.waiting && sending.card.handle.is_none() => {
+                    Some((*id, sending.card.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        cards.sort_by_key(|(id, _)| *id);
+        cards
     }
 
     /// Edit or Reject on a direct service-routed confirmation card: returns the answer to send
@@ -3648,6 +3677,7 @@ mod tests {
                 card: card(true),
                 reply_to: Some(42),
                 pending: None,
+                waiting: true,
             }),
             grants: Vec::new(),
         };
@@ -3663,7 +3693,10 @@ mod tests {
                 reply_to: Some("42".to_string())
             }))
         );
+        // Send works once: the card stands in the agent's chat and in the chat itself.
+        assert_eq!(tools.confirmed(&on, 9, ITEM), None);
         // Turned off between the card and Send: nothing goes, Claude hears why, the call ends.
+        tools.calls.insert(9, sending());
         let off = Chats::with_list("a1", vec![-5, 101], vec![]);
         let Some(Err((window, answer))) = tools.confirmed(&off, 9, ITEM) else {
             panic!("sent to a chat turned off");
@@ -3767,6 +3800,7 @@ mod tests {
                 card: hidden_card.clone(),
                 reply_to: None,
                 pending: None,
+                waiting: true,
             }),
             grants,
         };

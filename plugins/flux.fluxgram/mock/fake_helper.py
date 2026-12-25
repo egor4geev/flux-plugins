@@ -31,6 +31,7 @@ GIFs, @gif, opening a voice message, `fluxgram.render`; the cache (part 5): `flu
 `getStorageStatisticsFast` (FAKE_FILES_SIZE=<bytes> added to the files' size: a cache over the
 limit) and `optimizeStorage` (answered, nothing removed); polls and reactions: `fake_polls.py`.
 
+FAKE_OFFLINE=1: the accounts wait for the network (`connectionStateWaitingForNetwork`).
 FAKE_LOG=<path>: every request is appended there as it came (a scenario checks what was asked).
 """
 
@@ -168,7 +169,9 @@ class Client:
         self.send({"@type": "updateOption", "name": "my_id", "value": {"@type": "optionValueInteger", "value": str(self.user["id"])}})
         self.send({"@type": "updateUserStatus", "user_id": 42, "status": {"@type": "userStatusOnline", "expires": 0}})
         self.send({"@type": "updateUser", "user": self.user})
-        self.send({"@type": "updateConnectionState", "state": {"@type": "connectionStateReady"}})
+        offline = os.environ.get("FAKE_OFFLINE")
+        state = "connectionStateWaitingForNetwork" if offline else "connectionStateReady"
+        self.send({"@type": "updateConnectionState", "state": {"@type": state}})
         for hook in fake_world.ON_READY:
             hook(self)
         revoke = os.path.join(self.params["database_directory"], "revoke")

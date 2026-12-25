@@ -52,6 +52,8 @@ const EDIT_WINDOW: i64 = 48 * 3600;
 /// The message actions of a chat's conversation (`chat.rs` names them in its catalogue).
 pub const REPLY: &str = "reply";
 pub const EDIT: &str = "edit";
+/// Send Again: a message Telegram didn't take, where it may take it now.
+pub const RESEND: &str = "resend";
 /// Delete, for everyone in the chat.
 pub const DELETE: &str = "delete";
 /// Delete, only for the user (Telegram can't delete it for the others).
@@ -1345,6 +1347,10 @@ fn actions(cx: &Context, value: &Value, chat: i64, outgoing: bool) -> Vec<&'stat
     let sent = !value["sending_state"].is_object();
     if sent && cx.store.can_send(chat) {
         actions.push(REPLY);
+    }
+    let state = &value["sending_state"];
+    if state["@type"] == "messageSendingStateFailed" && state["can_retry"] == true {
+        actions.push(RESEND);
     }
     // Part 5: pin, the link, the sticker or the GIF to keep — of sent messages, not the chat's
     // own lines.

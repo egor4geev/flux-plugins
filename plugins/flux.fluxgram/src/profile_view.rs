@@ -25,7 +25,7 @@ use std::time::Duration;
 use base64::Engine;
 use flux_plugin_api::UiEvent;
 use flux_plugin_api::conversation::{self as conv, History};
-use flux_plugin_api::host::ui::{self, View};
+use flux_plugin_api::host::ui::{self, Style, View};
 use flux_plugin_api::view::*;
 use flux_plugin_api::{log, notify, service, system, timers, tr, trf};
 
@@ -92,7 +92,7 @@ impl Part {
     fn label(self) -> String {
         tr(match self {
             Part::Members => "Members",
-            Part::Media(MediaKind::Photos) => "Photos & Videos",
+            Part::Media(MediaKind::Photos) => "Media",
             Part::Media(MediaKind::Files) => "Files",
             Part::Media(MediaKind::Links) => "Links",
             Part::Media(MediaKind::Voice) => "Voice",
@@ -157,7 +157,7 @@ pub struct ProfileView {
     /// closed: a hidden chat's profile is then any chat's that isn't in the list.
     hidden: HashSet<ChatKey>,
     /// The view set last: an unchanged one isn't set again.
-    view: Option<View>,
+    view: Option<(View, Vec<Style>)>,
 }
 
 impl ProfileView {
@@ -662,6 +662,7 @@ impl ProfileView {
             children.push(row(
                 "profile-nav",
                 [button("profile-back", &tr("Back"))
+                    .look(Look::Quiet)
                     .icon("arrow-left")
                     .into()],
             ));
@@ -691,15 +692,15 @@ impl ProfileView {
                         .is_some_and(|chats| chats.contains(&key.chat))
                 });
                 children.extend(top(profile, listed, claude));
-                children.push(chips(profile, self.part()));
+                children.push(parts(profile, self.part()));
                 children.extend(self.part_view());
             }
         }
-        let view = column("profile-root", children).into_view();
+        let view = column("profile-root", children).into_styled_view();
         if self.view.as_ref() == Some(&view) {
             return;
         }
-        ui::set_view(PROFILE, &view);
+        ui::set_styled_view(PROFILE, &view.0, &view.1);
         self.view = Some(view);
     }
 
@@ -723,7 +724,7 @@ impl ProfileView {
                     tree.add(member_row(member));
                 }
                 vec![
-                    text_field(MEMBERS_SEARCH, &self.typed, Some(&tr("Search members"))),
+                    search_field(MEMBERS_SEARCH, &self.typed, &tr("Search members")),
                     tree.into_element(MEMBERS),
                 ]
             }
@@ -836,50 +837,47 @@ fn top(profile: &Profile, listed: Listed, claude: Option<bool>) -> Vec<Element> 
     if let Some(about) = &profile.about {
         parts.push(text("profile-about", [span(about)]));
     }
-    let mut info = Vec::new();
-    if let Some(username) = &profile.username {
-        info.push(property("username", &tr("Username"), vec![span(username)]));
+    let mut buttons: Vec<Element> = Vec::new();
+    if profile.can_message {
+        let write = button("profile-message", &tr("Write")).icon("chat");
+        buttons.push(write.primary().into());
     }
-    if let Some(phone) = &profile.phone {
-        info.push(property("phone", &tr("Phone"), vec![span(phone)]));
-    }
-    if let Some(link) = &profile.link {
-        info.push(property("link", &tr("Link"), vec![span(link)]));
-    }
+    let (words, icon) = match profile.muted {
+        true => ("Unmute", "volume"),
+        false => ("Mute", "volume-off"),
+    };
+    buttons.push(button("profile-mute", &tr(words)).icon(icon).into());
+    let (words, icon) = match listed {
+        Listed::Yes => ("Remove from FluxGram", "close"),
+        Listed::Hidden => ("Show in List", "eye"),
+        Listed::No => ("Add to FluxGram", "plus"),
+    };
+    buttons.push(button("profile-list", &tr(words)).icon(icon).into());
+    parts.push(row("profile-actions", buttons));
+    let facts = [
+        ("username", "Username", &profile.username),
+        ("phone", "Phone", &profile.phone),
+        ("link", "Link", &profile.link),
+    ];
+    let info: Vec<_> = facts
+        .into_iter()
+        .filter_map(|(id, name, value)| {
+            let value = value.as_ref()?;
+            Some(property(id, &tr(name), vec![span(value)]))
+        })
+        .collect();
     if !info.is_empty() {
         parts.push(properties("profile-info", info));
     }
-    let mut buttons: Vec<Element> = Vec::new();
-    if profile.can_message {
-        buttons.push(
-            button("profile-message", &tr("Send Message"))
-                .primary()
-                .into(),
-        );
-    }
-    let (label, icon) = match listed {
-        Listed::Yes => ("Remove from FluxGram", "minus"),
-        Listed::Hidden => ("Show in List", "icons/eye.svg"),
-        Listed::No => ("Add to FluxGram", "plus"),
-    };
-    buttons.push(button("profile-list", &tr(label)).icon(icon).into());
-    let (label, icon) = if profile.muted {
-        ("Unmute", "bell")
-    } else {
-        ("Mute", "icons/muted.svg")
-    };
-    buttons.push(button("profile-mute", &tr(label)).icon(icon).into());
-    parts.push(row("profile-actions", buttons));
     if let Some(on) = claude {
         parts.push(switch("profile-claude", &tr("Available to agents"), on));
     }
-    parts.push(divider("profile-divider"));
     parts
 }
 
-/// The parts' chips, the one on show primary, each with its count; a kind of media the chat has
+/// The parts to choose from, the members with their count; a kind of media the chat has
 /// none of isn't offered (unless it is on show).
-fn chips(profile: &Profile, current: Part) -> Element {
+fn parts(profile: &Profile, current: Part) -> Element {
     let count = |kind: MediaKind| {
         profile
             .counts
@@ -887,26 +885,18 @@ fn chips(profile: &Profile, current: Part) -> Element {
             .find(|(of, _)| *of == kind)
             .map(|(_, count)| *count)
     };
-    let mut buttons: Vec<Element> = Vec::new();
-    for part in Part::ALL {
-        let badge = match part {
-            Part::Members if !profile.group => continue,
-            Part::Members => Some(profile.members).filter(|members| *members > 0),
-            Part::Media(kind) => match count(kind) {
-                Some(0) | None if part != current => continue,
-                found => found.filter(|count| *count > 0),
-            },
-        };
-        let mut chip = button(&format!("part/{}", part.id()), &part.label());
-        if let Some(badge) = badge {
-            chip = chip.badge(&badge.to_string());
+    let offered = |part: &Part| match part {
+        Part::Members => profile.group,
+        Part::Media(kind) => *part == current || count(*kind).is_some_and(|count| count > 0),
+    };
+    let buttons = Part::ALL.into_iter().filter(offered).map(|part| {
+        let choice = button(&format!("part/{}", part.id()), &part.label());
+        match part == current {
+            true => choice.primary(),
+            false => choice,
         }
-        if part == current {
-            chip = chip.primary();
-        }
-        buttons.push(chip.into());
-    }
-    row("profile-parts", buttons)
+    });
+    segments("profile-parts", buttons)
 }
 
 fn member_row(member: &Member) -> RowSpec {

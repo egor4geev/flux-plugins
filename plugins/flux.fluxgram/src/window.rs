@@ -16,13 +16,15 @@
 //! refresh, the code's other way) tick only while their screen is on show: an idle window costs
 //! nothing.
 
+mod sign_in;
+
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
 use flux_plugin_api::agents::{self, AgentInfo};
 use flux_plugin_api::dialog::Ask;
-use flux_plugin_api::host::ui::{self, View};
+use flux_plugin_api::host::ui::{self, Style, View};
 use flux_plugin_api::tools::{self, ConfirmChoice, ToolImage, ToolOutput};
 use flux_plugin_api::view::*;
 use flux_plugin_api::{Event, UiEvent, agent, notify, service, timers, tr, trf};
@@ -33,10 +35,7 @@ use crate::claude::{Answer, Card, ClaudeAsk};
 use crate::list::{Go, HIDDEN, HIDE, List};
 use crate::memory::{CLEAR_ALL_CMD, DIALOG as MEMORY_DIALOG, MemoryAsk};
 use crate::memory_view::MemoryDialog;
-use crate::model::{
-    AccountView, ChatKey, CodeSent, Note, Request, Screen, SignIn, Snapshot, countdown, initials,
-    unix_now,
-};
+use crate::model::{AccountView, ChatKey, Note, Request, Screen, Snapshot, initials};
 use crate::profile_view::{PROFILE, ProfileGo, ProfileView, Section};
 use crate::service::HostWords;
 
@@ -78,7 +77,7 @@ pub struct Window {
     /// The Delete Speech Model question (Settings → FluxGram → Experimental), by its id.
     asr_delete_asked: Option<u64>,
     /// The views set, by window: an unchanged one isn't set again.
-    views: HashMap<&'static str, View>,
+    views: HashMap<&'static str, (View, Vec<Style>)>,
     /// Claude's calls passed to the service, not answered yet (part 6).
     calls: HashSet<u64>,
     /// The `send_message` cards shown, by call: what Edit puts into the chat's field.
@@ -257,6 +256,7 @@ impl Window {
                     }
                     match tools::confirm(call, &card.confirmation(&HostWords)) {
                         Ok(()) => {
+                            self.tabs.set_card(call, Some(card.clone()));
                             self.cards.insert(call, card);
                         }
                         Err(err) => {
@@ -267,6 +267,11 @@ impl Window {
                         }
                     }
                 }
+                // The cards of the service's own calls: over the fields of their chats.
+                Some(Note::Cards { cards }) => {
+                    let own = &self.cards;
+                    self.tabs.set_cards(cards, |call| own.contains_key(&call));
+                }
                 // Edit on a service-routed `send_message` card (API 0.8).
                 Some(Note::ClaudeDraft(card)) => {
                     self.tabs.claude_draft(&card);
@@ -274,7 +279,9 @@ impl Window {
                 }
                 // Reply with {agent}: the new session, its field taking the keyboard.
                 Some(Note::Session(reply)) => {
+                    let chosen = self.tabs.take_reply_agent().unwrap_or_default();
                     let session = agent::session()
+                        .agent(&chosen)
                         .title(&reply.title)
                         .attach(&reply.label, &reply.markdown);
                     if let Err(err) = session.start() {
@@ -302,6 +309,7 @@ impl Window {
             Event::ServiceStarted => {
                 // A service started again never heard of the calls passed to the old one.
                 for call in std::mem::take(&mut self.calls) {
+                    self.tabs.set_card(call, None);
                     tools::respond(call, ToolOutput::error(OFFLINE));
                 }
                 self.cards.clear();
@@ -327,34 +335,14 @@ impl Window {
             }
             Event::ToolCancelled(call) => {
                 self.cards.remove(&call);
+                self.tabs.set_card(call, None);
                 if self.calls.remove(&call) {
                     let _ = service::send_json(&Request::Claude(ClaudeAsk::Cancel { call }));
                 }
             }
             // The user chose on a `send_message` card (part 6): Send — the service sends it;
             // Edit — the text and the quote into the chat's field here; Don't Send.
-            Event::ToolConfirmed((call, choice)) => {
-                let Some(card) = self.cards.remove(&call) else {
-                    return;
-                };
-                if choice == ConfirmChoice::Confirmed {
-                    if service::send_json(&Request::Claude(ClaudeAsk::Confirm { call })).is_err()
-                        && self.calls.remove(&call)
-                    {
-                        tools::respond(call, ToolOutput::error(OFFLINE));
-                    }
-                    return;
-                }
-                let edit = choice == ConfirmChoice::Edit;
-                if edit {
-                    self.tabs.claude_draft(&card);
-                    self.tabs_go();
-                }
-                if self.calls.remove(&call) {
-                    tools::respond(call, output(card.declined(edit, &HostWords)));
-                    let _ = service::send_json(&Request::Claude(ClaudeAsk::Cancel { call }));
-                }
-            }
+            Event::ToolConfirmed((call, choice)) => self.card_answered(call, choice),
             Event::ToolWindowShown(window) if window == SIGN_IN => {
                 self.dialog = true;
                 self.render();
@@ -468,6 +456,41 @@ impl Window {
         }
     }
 
+    /// The user chose on a `send_message` card — in the agent's chat or over the field of the chat
+    /// it is about: Send — the service sends it; Edit — the text and the quote go into the field.
+    fn card_answered(&mut self, call: u64, choice: ConfirmChoice) {
+        self.tabs.set_card(call, None);
+        let Some(card) = self.cards.remove(&call) else {
+            // The service's own call: it does what the user chose.
+            let ask = match choice {
+                ConfirmChoice::Confirmed => ClaudeAsk::Confirm { call },
+                _ => ClaudeAsk::Decline {
+                    call,
+                    edit: choice == ConfirmChoice::Edit,
+                },
+            };
+            let _ = service::send_json(&Request::Claude(ask));
+            return;
+        };
+        if choice == ConfirmChoice::Confirmed {
+            if service::send_json(&Request::Claude(ClaudeAsk::Confirm { call })).is_err()
+                && self.calls.remove(&call)
+            {
+                tools::respond(call, ToolOutput::error(OFFLINE));
+            }
+            return;
+        }
+        let edit = choice == ConfirmChoice::Edit;
+        if edit {
+            self.tabs.claude_draft(&card);
+            self.tabs_go();
+        }
+        if self.calls.remove(&call) {
+            tools::respond(call, output(card.declined(edit, &HostWords)));
+            let _ = service::send_json(&Request::Claude(ClaudeAsk::Cancel { call }));
+        }
+    }
+
     /// What the chats' tabs asked the window for: the profile dialog's parts, hiding the chat.
     fn tabs_go(&mut self) {
         for go in self.tabs.take_go() {
@@ -483,6 +506,7 @@ impl Window {
                 TabGo::Opened(key) => self.list.tab_opened(&key),
                 TabGo::OpenAgentsSettings => agents::open_settings(),
                 TabGo::Memory(key) => self.memory.open(&key),
+                TabGo::Card(call, choice) => self.card_answered(call, choice),
             }
         }
     }
@@ -537,6 +561,9 @@ impl Window {
                 Go::Mute(key, Some(seconds)) => self.profile.mute_for(&key, seconds),
                 Go::Mute(key, None) => self.profile.mute(&key, false),
                 Go::StopBot(key) => self.tabs.stop_bot(key),
+                Go::SignOut(key) => self.confirm_sign_out(&key),
+                Go::Profile(key) => self.profile.open(&key, Section::Info),
+                Go::Memory(key) => self.memory.open(&key),
             }
         }
         // The hidden chats may have closed (the phrase left the search): the profile forgets them.
@@ -635,11 +662,11 @@ impl Window {
 
     /// Sets the window's view, unless it is the one already there.
     fn put(&mut self, window: &'static str, root: Element) {
-        let view = root.into_view();
+        let view = root.into_styled_view();
         if self.views.get(window) == Some(&view) {
             return;
         }
-        ui::set_view(window, &view);
+        ui::set_styled_view(window, &view.0, &view.1);
         self.views.insert(window, view);
     }
 
@@ -690,206 +717,6 @@ impl Window {
 
     // --- The Add Account dialog ---
 
-    fn render_dialog(&mut self) {
-        // Before the service's first word: the QR code's placeholder, as a sign-in starts.
-        let sign_in = self.state.sign_in.clone().unwrap_or(SignIn {
-            screen: Screen::Qr {
-                link: String::new(),
-            },
-            busy: false,
-            resending: false,
-            problem: None,
-        });
-        let mut children = Vec::new();
-        let mut buttons: Vec<Element> = Vec::new();
-        // Back waits for TDLib's answer; Cancel always works.
-        let back = || {
-            button("sign-in-back", &tr("Back"))
-                .enabled(!sign_in.busy)
-                .into()
-        };
-        let cancel = || button("sign-in-cancel", &tr("Cancel")).into();
-        let next = |label: &str| {
-            button("sign-in-next", label)
-                .primary()
-                .busy(sign_in.busy && !sign_in.resending)
-                .enabled(!sign_in.resending)
-                .into()
-        };
-        // The QR code's age: a new link starts the countdown again.
-        match &sign_in.screen {
-            Screen::Qr { link } if link.is_empty() => self.link = None,
-            Screen::Qr { link } if self.link.as_ref().is_none_or(|(shown, _)| shown != link) => {
-                self.link = Some((link.clone(), Instant::now()));
-            }
-            Screen::Qr { .. } => {}
-            _ => self.link = None,
-        }
-        self.counting = false;
-        match &sign_in.screen {
-            Screen::NotSetUp => {
-                children.push(text(
-                    "sign-in-about",
-                    [span(&tr(
-                        "FluxGram isn't set up to sign in to Telegram yet. An update of the plugin will bring it.",
-                    ))],
-                ));
-                buttons.extend([spacer("sign-in-gap"), cancel()]);
-            }
-            Screen::Qr { link } => {
-                // An empty link: the placeholder with a spinner, until TDLib gets the code — but
-                // not under a problem, which no wait mends.
-                if !link.is_empty() || sign_in.problem.is_none() {
-                    children.push(qr("sign-in-qr", link));
-                }
-                children.push(markdown(
-                    "sign-in-steps",
-                    &tr("1. Open Telegram on your phone\n2. Go to Settings → Devices → Link Desktop Device\n3. Point the camera at the code"),
-                ));
-                let age = self
-                    .link
-                    .as_ref()
-                    .map_or(0, |(_, at)| at.elapsed().as_secs());
-                let countdown = if link.is_empty() {
-                    tr("Getting the code…")
-                } else {
-                    match QR_LIFETIME.checked_sub(age).filter(|left| *left > 0) {
-                        Some(left) => trf("The code refreshes in {0} s", &[&left]),
-                        None => tr("Refreshing the code…"),
-                    }
-                };
-                if sign_in.problem.is_none() {
-                    children.push(text(
-                        "sign-in-countdown",
-                        [span(&countdown).tone(Tone::Dim)],
-                    ));
-                }
-                buttons.extend([
-                    button("sign-in-phone", &tr("Use Phone Number"))
-                        .icon("icons/phone.svg")
-                        .into(),
-                    spacer("sign-in-gap"),
-                    cancel(),
-                ]);
-            }
-            Screen::Phone => {
-                children.push(about(&tr("Your phone number with the country code.")));
-                children.push(text_field(
-                    PHONE,
-                    self.field(PHONE),
-                    Some("+7 900 000-00-00"),
-                ));
-                buttons.extend([back(), spacer("sign-in-gap"), cancel(), next(&tr("Next"))]);
-            }
-            Screen::Code {
-                phone,
-                sent,
-                resend,
-                resend_at,
-            } => {
-                children.push(about(&code_sent_text(*sent, phone)));
-                children.push(text_field(CODE, self.field(CODE), Some(&tr("Code"))));
-                // Didn't get the code: another way when Telegram has one (after its countdown),
-                // and the QR code, which needs no code.
-                children.push(text(
-                    "sign-in-no-code",
-                    [span(&tr(
-                        "Didn't get the code? You can also sign in with the QR code from your phone.",
-                    ))
-                    .tone(Tone::Dim)],
-                ));
-                // The QR code first: it's the main way.
-                let mut other: Vec<Element> = vec![
-                    button("sign-in-use-qr", &tr("Sign In with QR Code"))
-                        .icon("icons/qr.svg")
-                        .enabled(!sign_in.busy)
-                        .into(),
-                ];
-                if let Some(next) = resend {
-                    let left = resend_at.saturating_sub(unix_now());
-                    self.counting = left > 0;
-                    let label = if left > 0 {
-                        trf(resend_wait(*next), &[&countdown(left)])
-                    } else {
-                        resend_label(*next)
-                    };
-                    other.push(
-                        button("sign-in-resend", &label)
-                            .enabled(left == 0 && (!sign_in.busy || sign_in.resending))
-                            .busy(sign_in.resending)
-                            .into(),
-                    );
-                }
-                children.push(row("sign-in-other", other));
-                buttons.extend([back(), spacer("sign-in-gap"), cancel(), next(&tr("Next"))]);
-            }
-            Screen::Password { hint } => {
-                children.push(about(&tr("The account is protected with a password.")));
-                children.push(password_field(
-                    PASSWORD,
-                    self.field(PASSWORD),
-                    Some(&tr("Password")),
-                ));
-                if !hint.is_empty() {
-                    children.push(text(
-                        "sign-in-hint",
-                        [span(&trf("Hint: {0}", &[hint])).tone(Tone::Dim)],
-                    ));
-                }
-                buttons.extend([
-                    back(),
-                    spacer("sign-in-gap"),
-                    cancel(),
-                    next(&tr("Sign In")),
-                ]);
-            }
-            Screen::EmailAddress => {
-                children.push(about(&tr(
-                    "Telegram asks for an email address to send the codes to.",
-                )));
-                children.push(text_field(
-                    EMAIL,
-                    self.field(EMAIL),
-                    Some("name@example.com"),
-                ));
-                buttons.extend([back(), spacer("sign-in-gap"), cancel(), next(&tr("Next"))]);
-            }
-            Screen::EmailCode { pattern } => {
-                children.push(about(&trf("The code sent to {0}.", &[pattern])));
-                children.push(text_field(
-                    EMAIL_CODE,
-                    self.field(EMAIL_CODE),
-                    Some(&tr("Code")),
-                ));
-                buttons.extend([back(), spacer("sign-in-gap"), cancel(), next(&tr("Next"))]);
-            }
-            Screen::NoAccount => {
-                children.push(text(
-                    "sign-in-about",
-                    [span(&tr(
-                        "This number has no Telegram account. Sign up in the Telegram app first, then add it here.",
-                    ))],
-                ));
-                buttons.extend([back(), spacer("sign-in-gap"), cancel()]);
-            }
-        }
-        if let Some(problem) = &sign_in.problem {
-            let (template, value) = problem.text();
-            let line = match value {
-                Some(value) => trf(template, &[&value]),
-                None => tr(template),
-            };
-            children.push(text("sign-in-error", [span(&line).tone(Tone::Error)]));
-        }
-        children.push(row("sign-in-buttons", buttons));
-        self.put(SIGN_IN, column("sign-in-root", children));
-        self.sync_tick();
-    }
-
-    fn field(&self, field: &str) -> &str {
-        self.typed.get(field).map_or("", String::as_str)
-    }
-
     /// The countdowns' timer runs only while the QR code, or the code screen counting down to its
     /// other way, is on show in this window.
     fn sync_tick(&mut self) {
@@ -913,54 +740,12 @@ const EMAIL: &str = "sign-in-email-field";
 const EMAIL_CODE: &str = "sign-in-email-code-field";
 const FIELDS: [&str; 5] = [PHONE, CODE, PASSWORD, EMAIL, EMAIL_CODE];
 
-fn about(line: &str) -> Element {
-    text("sign-in-about", [span(line).tone(Tone::Dim)])
-}
-
 /// An account's picture: its photo, or its initials on its color.
 pub fn avatar_of(account: &AccountView) -> AvatarSpec {
     AvatarSpec {
         image: account.photo.clone(),
         initials: initials(&account.name),
         color: account.color,
-    }
-}
-
-/// Where the code went, in a line.
-fn code_sent_text(sent: CodeSent, phone: &str) -> String {
-    let phone = if phone.starts_with('+') {
-        phone.to_string()
-    } else {
-        format!("+{phone}")
-    };
-    match sent {
-        CodeSent::App => tr("We've sent the code to Telegram on your other device."),
-        CodeSent::Sms => trf("We've sent the code by SMS to {0}.", &[&phone]),
-        CodeSent::Call => trf("We're calling {0} to dictate the code.", &[&phone]),
-        CodeSent::FlashCall | CodeSent::MissedCall => trf(
-            "We're calling {0}: the code is the last digits of the calling number.",
-            &[&phone],
-        ),
-        CodeSent::Fragment => tr("We've sent the code to your anonymous number."),
-        CodeSent::Other => trf("Type the code sent to {0}.", &[&phone]),
-    }
-}
-
-/// The button that asks for the code another way.
-fn resend_label(next: CodeSent) -> String {
-    match next {
-        CodeSent::Sms => tr("Send by SMS"),
-        CodeSent::Call | CodeSent::FlashCall | CodeSent::MissedCall => tr("Call Me"),
-        _ => tr("Send Again"),
-    }
-}
-
-/// The same button counting down: a template for `trf` with "0:58" in `{0}`.
-fn resend_wait(next: CodeSent) -> &'static str {
-    match next {
-        CodeSent::Sms => "Send by SMS in {0}",
-        CodeSent::Call | CodeSent::FlashCall | CodeSent::MissedCall => "Call Me in {0}",
-        _ => "Send Again in {0}",
     }
 }
 

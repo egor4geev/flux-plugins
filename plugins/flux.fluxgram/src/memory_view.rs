@@ -3,19 +3,18 @@
 
 use flux_plugin_api::UiEvent;
 use flux_plugin_api::dialog::Ask;
-use flux_plugin_api::host::ui::{self, View};
+use flux_plugin_api::host::ui::{self, Style, View};
 use flux_plugin_api::view::*;
 use flux_plugin_api::{service, tr};
 
-use crate::memory::{DIALOG, MemoryAsk, MemoryView};
+use crate::memory::{DIALOG, MemoryAsk, MemoryItem, MemoryView};
 use crate::model::{ChatKey, Request};
 
-const LIST: &str = "memory-list";
 const ADD_FIELD: &str = "memory-add-field";
 const ADD_BTN: &str = "memory-add-btn";
 const CLEAR_BTN: &str = "memory-clear-btn";
-const CLOSE_BTN: &str = "memory-close-btn";
-const DELETE_ACTION: &str = "delete";
+/// Deletes a note: `memory-delete/<key>`.
+const DELETE: &str = "memory-delete/";
 
 /// Window-side controller for the Agent Memory dialog.
 #[derive(Default)]
@@ -23,7 +22,7 @@ pub struct MemoryDialog {
     open: bool,
     data: Option<MemoryView>,
     draft: String,
-    view: Option<View>,
+    view: Option<(View, Vec<Style>)>,
     clear_asked: Option<(u64, ChatKey)>,
 }
 
@@ -54,6 +53,11 @@ impl MemoryDialog {
         {
             return;
         }
+        let title = match data.title.as_str() {
+            "" => String::new(),
+            chat => format!("{} · {chat}", tr("Agent Memory")),
+        };
+        ui::set_title(DIALOG, &title);
         self.data = Some(data);
         self.render();
     }
@@ -61,6 +65,7 @@ impl MemoryDialog {
     pub fn shown(&mut self, open: bool) {
         self.open = open;
         if !open {
+            ui::set_title(DIALOG, "");
             self.data = None;
             self.draft.clear();
             self.view = None;
@@ -100,14 +105,6 @@ impl MemoryDialog {
                 self.submit_draft();
             }
             (ADD_BTN, UiEvent::Clicked) => self.submit_draft(),
-            (LIST, UiEvent::RowAction((item_key, action))) if action == DELETE_ACTION => {
-                if let Some(data) = &self.data {
-                    let _ = service::send_json(&Request::Memory(MemoryAsk::Remove {
-                        key: data.key.clone(),
-                        item_key,
-                    }));
-                }
-            }
             (CLEAR_BTN, UiEvent::Clicked) => {
                 if let Some(data) = &self.data
                     && !data.items.is_empty()
@@ -122,9 +119,13 @@ impl MemoryDialog {
                     self.clear_asked = Some((id, data.key.clone()));
                 }
             }
-            (CLOSE_BTN, UiEvent::Clicked) => {
-                ui::hide(DIALOG);
-                self.shown(false);
+            (element, UiEvent::Clicked) => {
+                if let (Some(item), Some(data)) = (element.strip_prefix(DELETE), &self.data) {
+                    let _ = service::send_json(&Request::Memory(MemoryAsk::Remove {
+                        key: data.key.clone(),
+                        item_key: item.to_string(),
+                    }));
+                }
             }
             _ => {}
         }
@@ -146,98 +147,82 @@ impl MemoryDialog {
     }
 
     fn render(&mut self) {
-        let mut children: Vec<Element> = Vec::new();
         let Some(data) = &self.data else {
-            children.push(text(
-                "memory-loading",
-                [span(&tr("Loading…")).tone(Tone::Dim)],
-            ));
-            let view = column("memory-root", children).into_view();
-            self.put(view);
-            return;
+            let loading = note("memory-loading", &tr("Loading…"));
+            return self.put(column("memory-root", [loading]));
         };
-
-        if !data.title.is_empty() {
-            children.push(text("memory-title", [span(&data.title).bold()]));
-        }
-
-        let cipher_note = if data.hidden {
-            tr("Encrypted with your hidden-chats phrase.")
-        } else {
-            tr("Encrypted with a local key.")
-        };
-        children.push(text("memory-cipher", [span(&cipher_note).tone(Tone::Dim)]));
-
+        let mut children: Vec<Element> = Vec::new();
         if !data.enabled {
-            children.push(text(
-                "memory-disabled",
-                [span(&tr(
-                    "Disabled in Settings → FluxGram → Experimental. Agents can't read or update this memory until enabled.",
-                ))
-                .tone(Tone::Warning)],
-            ));
+            let words = tr(
+                "Disabled in Settings → FluxGram → Experimental. Agents can't read or update this memory until enabled.",
+            );
+            let words = [span(&words).tone(Tone::Warning)];
+            children.push(text("memory-disabled", words).look(Look::Note).icon("info"));
         }
-
         if data.locked {
-            children.push(text(
+            children.push(label(
                 "memory-locked",
-                [span(&tr(
-                    "Hidden chats are locked — enter your hidden-chats phrase in FluxGram first.",
-                ))
-                .tone(Tone::Dim)],
+                &tr("Hidden chats are locked — enter your hidden-chats phrase in FluxGram first."),
             ));
         } else {
-            children.push(divider("memory-div-top"));
-            if data.items.is_empty() {
-                children.push(text(
+            children.push(match data.items.is_empty() {
+                true => label(
                     "memory-empty",
-                    [span(&tr("No remembered facts for this chat yet.")).tone(Tone::Dim)],
-                ));
-            } else {
-                let mut tree = Tree::new().two_line();
-                for item in &data.items {
-                    let subtitle = match &item.date {
-                        Some(date) => format!("{date} · {}", item.key),
-                        None => item.key.clone(),
-                    };
-                    let row = RowSpec::new(&item.key, &item.text)
-                        .icon("agents")
-                        .subtitle(vec![span(&subtitle).tone(Tone::Dim)])
-                        .action(DELETE_ACTION, Some(&tr("Delete")), Some("close"), false);
-                    tree.add(row);
-                }
-                children.push(tree.into_element(LIST));
-            }
-
-            children.push(divider("memory-div-add"));
+                    &tr("The agent remembers nothing about this chat yet."),
+                ),
+                false => group("memory-notes", data.items.iter().map(memory_row)),
+            });
             children.push(row(
                 "memory-add-row",
                 [
                     text_field(ADD_FIELD, &self.draft, Some(&tr("Add a note…"))),
                     button(ADD_BTN, &tr("Add"))
+                        .primary()
                         .enabled(!self.draft.trim().is_empty())
                         .into(),
                 ],
             ));
         }
-
-        let mut footer: Vec<Element> = Vec::new();
+        let cipher = match data.hidden {
+            true => tr("Encrypted with your hidden-chats phrase"),
+            false => tr("Encrypted with a local key"),
+        };
+        let mut foot = vec![
+            note("memory-cipher", &cipher).icon("lock"),
+            spacer("memory-footer-gap"),
+        ];
         if !data.locked && !data.items.is_empty() {
-            footer.push(button(CLEAR_BTN, &tr("Clear Memory")).into());
+            let clear = button(CLEAR_BTN, &tr("Clear Memory")).look(Look::Danger);
+            foot.push(clear.into());
         }
-        footer.push(spacer("memory-footer-gap"));
-        footer.push(button(CLOSE_BTN, &tr("Close")).primary().into());
-        children.push(row("memory-footer", footer));
-
-        let view = column("memory-root", children).into_view();
-        self.put(view);
+        children.push(footer("memory-footer", foot));
+        self.put(column("memory-root", children));
     }
 
-    fn put(&mut self, view: View) {
+    fn put(&mut self, root: Element) {
+        let view = root.into_styled_view();
         if self.view.as_ref() == Some(&view) {
             return;
         }
-        ui::set_view(DIALOG, &view);
+        ui::set_styled_view(DIALOG, &view.0, &view.1);
         self.view = Some(view);
     }
+}
+
+/// A note, whole, when it was made, and the button that deletes it.
+fn memory_row(item: &MemoryItem) -> Element {
+    let id = |part: &str| format!("memory-{part}/{}", item.key);
+    let date = item.date.as_ref().map(|date| note(&id("date"), date));
+    let words = std::iter::once(label(&id("text"), &item.text)).chain(date);
+    setting(
+        &id("row"),
+        [
+            column(&id("words"), words),
+            icon_button(
+                &format!("{DELETE}{}", item.key),
+                "trash",
+                &tr("Delete Note"),
+            ),
+        ],
+    )
 }

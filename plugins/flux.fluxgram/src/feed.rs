@@ -1923,6 +1923,20 @@ impl Feed {
                     }),
                 );
             }
+            Request::ResendMessage { key, message } => {
+                let ids = self.message_ids(&key, &[message]);
+                if ids.is_empty() {
+                    return;
+                }
+                cx.td.send(
+                    &key.account,
+                    json!({"@type": "resendMessages", "chat_id": key.chat, "message_ids": ids}),
+                    Asked::Feed(Ask::Done {
+                        what: "resendMessages",
+                        told: Some("Couldn't send the message"),
+                    }),
+                );
+            }
             // Part 5: selected messages, albums whole.
             Request::DeleteMany {
                 key,
