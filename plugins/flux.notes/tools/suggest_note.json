@@ -1,0 +1,18 @@
+{
+  "type": "object",
+  "properties": {
+    "title": {
+      "type": "string",
+      "maxLength": 160,
+      "description": "A short title, in the user's language."
+    },
+    "text": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 100000,
+      "description": "The note's text: plain text, in the user's language."
+    }
+  },
+  "required": ["text"],
+  "additionalProperties": false
+}

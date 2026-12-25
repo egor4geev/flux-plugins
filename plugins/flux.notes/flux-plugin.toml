@@ -1,0 +1,105 @@
+# Private Notes for Flux: notes only the person reads, encrypted on the disk (ChaCha20-Poly1305, the
+# key in Flux's secrets, and under a password when there is one). An agent may suggest a note — it is
+# written when the person says so — and there is no tool that reads one.
+id = "flux.notes"
+name = "Private Notes"
+version = "0.1.0"
+api = "0.12"
+authors = ["Egor Ageev"]
+description = "Your own notes beside the project, encrypted on this computer. An agent may suggest a note, and only you save it; a note gets to a chat only when you put it there."
+repository = "https://github.com/egor4geev/flux-plugins"
+icon = "icons/notes.svg"
+# The notes stay when the plugin is uninstalled, and so does the key they are read with.
+keep-secrets = true
+wasm = "target/wasm32-wasip2/release/flux_notes.wasm"
+
+[permissions]
+project = "none"
+# A chosen note in a chat's field; the person sends it.
+agent = true
+
+[[commands]]
+id = "open"
+title = "Open the Private Notes"
+category = "Notes"
+
+[[commands]]
+id = "new"
+title = "New Private Note"
+category = "Notes"
+
+[[commands]]
+id = "lock"
+title = "Lock the Private Notes"
+category = "Notes"
+
+# At a session in the Agents console: a request in its field, for the person to send.
+[[agent-actions]]
+id = "suggest"
+title = "Suggest a Note for the Private Notes"
+icon = "note"
+
+[[tool-windows]]
+id = "notes"
+title = "Private Notes"
+icon = "icons/notes.svg"
+location = "window"
+width = 818
+height = 598
+
+[[tool-windows]]
+id = "password"
+title = "Set a Password"
+icon = "icons/notes.svg"
+location = "dialog"
+
+[[tool-windows]]
+id = "code"
+title = "New Recovery Code"
+icon = "icons/notes.svg"
+location = "dialog"
+
+[[tool-windows]]
+id = "send"
+title = "Add the Note to a Chat"
+icon = "icons/notes.svg"
+location = "dialog"
+
+[[tools]]
+name = "suggest_note"
+title = "Suggest a Private Note"
+description = "Suggests a note for the user's private notes: a short title and the text worth keeping. The user sees the suggestion and saves, edits or skips it; the answer says only which. Private notes can't be read or listed. Use it when the user asks to note something down, not on your own."
+schema = "tools/suggest_note.json"
+write = true
+always-ask = true
+
+[[settings]]
+key = "protection"
+type = "section"
+title = "Protection"
+description = "Without a password the key lies on this computer too, and an agent you let run commands could, in theory, decrypt the notes. A password closes that way: it is set in the notes' window, under Protection."
+
+[[settings]]
+key = "auto-lock"
+type = "choice"
+title = "Lock by itself"
+description = "Counted from the last thing done in the notes. Works with a password."
+default = "15"
+options = [
+    { value = "5", title = "After 5 minutes" },
+    { value = "15", title = "After 15 minutes" },
+    { value = "60", title = "After an hour" },
+    { value = "never", title = "By hand only" },
+]
+
+[[settings]]
+key = "agents"
+type = "section"
+title = "Agents"
+
+[[settings]]
+key = "suggestions"
+type = "bool"
+title = "Agents may suggest notes"
+description = "A suggestion always waits for your decision. Agents can't read the notes through Flux."
+default = true

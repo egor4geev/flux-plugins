@@ -1,0 +1,45 @@
+[package]
+name = "flux-notes"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Private encrypted notes in Flux: only the person writes them down, an agent may only suggest one."
+
+[lib]
+crate-type = ["cdylib"]
+doctest = false
+
+[dependencies]
+# Flux Plugin API 0.12 SDK, pinned to the Flux 0.10.0-beta.5 release commit (pre-release a6cc053).
+flux-plugin-api = { git = "https://github.com/egor4geev/flux", rev = "a6cc0534578217797f5aaeb8ccbb174c81e6dcc7" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# The cipher, the password's key and the wiping of both: RustCrypto, in pure Rust. Randomness is the system's.
+argon2 = { version = "0.5", default-features = false, features = ["alloc", "zeroize"] }
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+getrandom = "0.3"
+zeroize = { version = "1", features = ["derive"] }
+
+# Plugins are small: Flux compiles the component when it loads it.
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+
+# A password's key is slow on purpose: for whoever guesses it, not because of the build.
+[profile.release.package.argon2]
+opt-level = 3
+
+[profile.release.package.blake2]
+opt-level = 3
+
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
+
+# A plugin is a project of its own: `cargo build --release --target wasm32-wasip2`.
+[workspace]
